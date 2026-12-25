@@ -1,4 +1,3 @@
-import json
 import os
 import sys
 import traceback
@@ -6,15 +5,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaFileUpload
+import requests
 
-DEFAULT_FOLDER_ID = "1TCpxi_w2w1kg5WIIf0JxCASb2vFPAWjM"
-SCOPES = ["https://www.googleapis.com/auth/drive"]
 REPORT_FILENAME = "daily_report.md"
 ERROR_LOG_FILENAME = "error_log.md"
+REQUEST_TIMEOUT_SECONDS = 30
 
 
 def get_taiwan_now() -> datetime:
@@ -26,100 +21,73 @@ def get_taiwan_now() -> datetime:
     return datetime.now(tz)
 
 
-def build_drive_service():
-    """Initialize Google Drive API client from GDRIVE_SERVICE_ACCOUNT_JSON env var."""
-    raw_json = os.environ.get("GDRIVE_SERVICE_ACCOUNT_JSON", "").strip()
-    if not raw_json:
+def get_webhook_url() -> str:
+    """Read and validate GDRIVE_WEBHOOK_URL from environment variables."""
+    webhook_url = os.environ.get("GDRIVE_WEBHOOK_URL", "").strip()
+    if not webhook_url:
         raise ValueError(
-            "Environment variable GDRIVE_SERVICE_ACCOUNT_JSON is missing or empty."
+            "Environment variable GDRIVE_WEBHOOK_URL is missing or empty."
         )
-
-    try:
-        service_account_info = json.loads(raw_json)
-    except json.JSONDecodeError as exc:
+    if not webhook_url.startswith(("https://", "http://")):
         raise ValueError(
-            f"GDRIVE_SERVICE_ACCOUNT_JSON is not valid JSON: {exc}"
-        ) from exc
-
-    credentials = service_account.Credentials.from_service_account_info(
-        service_account_info,
-        scopes=SCOPES,
-    )
-    return build("drive", "v3", credentials=credentials, cache_discovery=False)
+            "GDRIVE_WEBHOOK_URL must be a valid HTTP/HTTPS URL."
+        )
+    return webhook_url
 
 
-def upload_markdown_to_drive(
-    service, file_path: Path, folder_id: str, remote_name: str | None = None
-) -> dict:
-    """Upload a local markdown file to the target Google Drive folder."""
-    target_name = remote_name or file_path.name
-    file_metadata = {
-        "name": target_name,
-        "parents": [folder_id],
+def send_to_webhook(webhook_url: str, filename: str, content: str) -> requests.Response:
+    """Send filename and markdown content as JSON payload to Google Apps Script webhook."""
+    payload = {
+        "filename": filename,
+        "content": content,
     }
-    media = MediaFileUpload(
-        str(file_path),
-        mimetype="text/markdown",
-        resumable=False,
+    response = requests.post(
+        webhook_url,
+        json=payload,
+        timeout=REQUEST_TIMEOUT_SECONDS,
     )
-    created_file = (
-        service.files()
-        .create(
-            body=file_metadata,
-            media_body=media,
-            fields="id, name, webViewLink",
-            supportsAllDrives=True,
-        )
-        .execute()
-    )
-    return created_file
+    response.raise_for_status()
+    return response
 
 
-def generate_daily_report(
-    output_path: Path, executed_at: datetime, folder_id: str
-) -> Path:
-    """Run test task logic and generate a Markdown report with Taiwan timestamp."""
+def generate_daily_report(executed_at: datetime) -> str:
+    """Run test task logic and return Markdown report content with Taiwan timestamp."""
     timestamp_str = executed_at.strftime("%Y-%m-%d %H:%M:%S %Z (UTC%z)")
     github_run_id = os.environ.get("GITHUB_RUN_ID", "local")
     github_repository = os.environ.get("GITHUB_REPOSITORY", "local")
     trigger_event = os.environ.get("GITHUB_EVENT_NAME", "manual/local")
 
-    content = f"""# Daily Automation Test Report
+    return f"""# Daily Automation Test Report
 
 - **執行狀態 (Status)**: ✅ SUCCESS
 - **執行時間 (Taiwan Time)**: `{timestamp_str}`
-- **目標 Google Drive 資料夾 ID**: `{folder_id}`
+- **上傳方式 (Method)**: Google Apps Script Webhook (`GDRIVE_WEBHOOK_URL`)
 - **執行環境 (Repository)**: `{github_repository}`
 - **觸發方式 (Event)**: `{trigger_event}`
 - **GitHub Run ID**: `{github_run_id}`
 
 ## 測試結果摘要
 
-1. 成功讀取服務帳戶憑證並初始化 Google Drive API 連線。
-2. 成功產生自動化測試報告 `{output_path.name}`。
-3. 準備上傳至指定的 Google Drive 資料夾。
+1. 成功讀取 `GDRIVE_WEBHOOK_URL` 設定。
+2. 成功產生自動化測試報告 `{REPORT_FILENAME}`。
+3. 準備透過 HTTP POST (JSON) 發送至 Google Apps Script Webhook 並寫入 Google Drive。
 """
-    output_path.write_text(content, encoding="utf-8")
-    return output_path
 
 
 def generate_error_log(
-    output_path: Path,
     executed_at: datetime,
-    folder_id: str,
     exc: Exception,
     tb_str: str,
-) -> Path:
-    """Generate an error_log.md file containing a structured error summary."""
+) -> str:
+    """Return error_log.md content containing a structured error summary."""
     timestamp_str = executed_at.strftime("%Y-%m-%d %H:%M:%S %Z (UTC%z)")
     github_run_id = os.environ.get("GITHUB_RUN_ID", "local")
     trigger_event = os.environ.get("GITHUB_EVENT_NAME", "manual/local")
 
-    content = f"""# Automation Execution Error Log
+    return f"""# Automation Execution Error Log
 
 - **執行狀態 (Status)**: ❌ FAILED
 - **發生時間 (Taiwan Time)**: `{timestamp_str}`
-- **目標 Google Drive 資料夾 ID**: `{folder_id}`
 - **觸發方式 (Event)**: `{trigger_event}`
 - **GitHub Run ID**: `{github_run_id}`
 - **錯誤類型 (Exception Type)**: `{type(exc).__name__}`
@@ -131,55 +99,55 @@ def generate_error_log(
 {tb_str.strip()}
 ```
 """
-    output_path.write_text(content, encoding="utf-8")
-    return output_path
 
 
 def main() -> int:
-    folder_id = os.environ.get("GDRIVE_FOLDER_ID", DEFAULT_FOLDER_ID).strip() or DEFAULT_FOLDER_ID
     executed_at = get_taiwan_now()
     report_path = Path(REPORT_FILENAME)
     error_log_path = Path(ERROR_LOG_FILENAME)
-    drive_service = None
+    webhook_url: str | None = None
 
     try:
-        print(f"[{executed_at.isoformat()}] Starting Google Drive automation...")
-        drive_service = build_drive_service()
+        print(f"[{executed_at.isoformat()}] Starting Google Drive webhook automation...")
+        webhook_url = get_webhook_url()
 
         # Optional test hook to simulate failure when testing error logging
         if os.environ.get("SIMULATE_ERROR", "").lower() in {"1", "true", "yes"}:
             raise RuntimeError("Simulated execution error triggered by SIMULATE_ERROR.")
 
-        generate_daily_report(report_path, executed_at, folder_id)
-        uploaded = upload_markdown_to_drive(drive_service, report_path, folder_id)
+        report_content = generate_daily_report(executed_at)
+        report_path.write_text(report_content, encoding="utf-8")
+
+        response = send_to_webhook(webhook_url, REPORT_FILENAME, report_content)
         print(
-            f"Successfully uploaded '{uploaded.get('name')}' "
-            f"(file ID: {uploaded.get('id')})."
+            f"Successfully sent '{REPORT_FILENAME}' to webhook "
+            f"(HTTP {response.status_code})."
         )
-        if uploaded.get("webViewLink"):
-            print(f"Drive link: {uploaded['webViewLink']}")
+        if response.text.strip():
+            print(f"Webhook response: {response.text.strip()[:300]}")
         return 0
 
     except Exception as exc:
         tb_str = traceback.format_exc()
         print(f"Automation failed: {exc}", file=sys.stderr)
-        generate_error_log(error_log_path, executed_at, folder_id, exc, tb_str)
+
+        error_content = generate_error_log(executed_at, exc, tb_str)
+        error_log_path.write_text(error_content, encoding="utf-8")
         print(f"Generated error log at '{error_log_path}'.", file=sys.stderr)
 
         try:
-            if drive_service is None:
-                drive_service = build_drive_service()
-            uploaded_err = upload_markdown_to_drive(
-                drive_service, error_log_path, folder_id
+            target_url = webhook_url or get_webhook_url()
+            err_response = send_to_webhook(
+                target_url, ERROR_LOG_FILENAME, error_content
             )
             print(
-                f"Uploaded error log '{uploaded_err.get('name')}' "
-                f"(file ID: {uploaded_err.get('id')}) to Drive folder '{folder_id}'.",
+                f"Sent '{ERROR_LOG_FILENAME}' to webhook "
+                f"(HTTP {err_response.status_code}).",
                 file=sys.stderr,
             )
-        except (Exception, HttpError) as upload_exc:
+        except Exception as upload_exc:
             print(
-                f"Failed to upload error_log.md to Google Drive: {upload_exc}",
+                f"Failed to send error_log.md to webhook: {upload_exc}",
                 file=sys.stderr,
             )
 
