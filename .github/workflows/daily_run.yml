@@ -27,7 +27,7 @@ jobs:
 
       - name: Run daily report upload script
         env:
-          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_WEBHOOK_URL: ${{ secrets.GDRIVE_WEBHOOK_URL }}
         run: python main.py
 
       - name: Upload generated Markdown logs as workflow artifacts
