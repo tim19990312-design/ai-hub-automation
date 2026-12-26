@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import base64
 import csv
 import email.utils
@@ -2231,6 +2232,7 @@ def render_interactive_html(
     table_png_path: str | Path,
     chart_png_path: str | Path,
     out_html_path: str | Path,
+    gdrive_logs: list[dict[str, Any]] | None = None,
 ) -> Path:
     """Generate mobile-friendly interactive HTML report with search/filter + embedded PNGs."""
     table_b64 = _encode_png_b64(table_png_path)
@@ -2282,6 +2284,25 @@ def render_interactive_html(
             f"<td>{html.escape(it.neckline_status)}</td>"
             f"<td>{html.escape(it.warrant_opportunity_signal)}</td>"
             f"</tr>"
+        )
+
+    gdrive_diag_html = ""
+    if gdrive_logs:
+        diag_items = []
+        for entry in gdrive_logs:
+            status_txt = (
+                f"HTTP {entry.get('status_code')} ({entry.get('response') or 'OK'})"
+                if entry.get("ok")
+                else f"SKIPPED ({entry.get('reason', 'N/A')})"
+            )
+            diag_items.append(
+                f"<li><code>{html.escape(str(entry.get('subfolder', '')))}/{html.escape(str(entry.get('filename', '')))}</code> → {html.escape(status_txt)}</li>"
+            )
+        gdrive_diag_html = (
+            '<div class="card"><details><summary style="cursor:pointer;color:#9ca3af;font-size:0.85rem;">'
+            'Google Drive 備份歸檔紀錄</summary>'
+            f'<ul style="font-size:0.82rem;color:#cbd5e1;margin-top:8px;">{"".join(diag_items)}</ul>'
+            "</details></div>"
         )
 
     full_html = f"""<!DOCTYPE html>
@@ -2355,6 +2376,7 @@ def render_interactive_html(
   <div class="card report">
     {report_html}
   </div>
+  {gdrive_diag_html}
 </div>
 <script>
 let currentTag = 'all';
@@ -2382,6 +2404,150 @@ function filterSearch() {{ applyFilters(); }}
     path = Path(out_html_path)
     path.write_text(full_html, encoding="utf-8")
     return path
+
+
+def _classify_watchlist_valuation(it: CBAnalytics) -> tuple[str, str]:
+    """Give explicit status & valuation assessment for each watchlist CB."""
+    if it.call_risk_status != "安全" or it.bad_news_hits:
+        reasons = []
+        if it.call_risk_status != "安全":
+            reasons.append(it.call_risk_status)
+        if it.bad_news_hits:
+            reasons.append(f"利空關鍵字({','.join(it.bad_news_hits)})")
+        return "⚠️ 風險注意", f"觸發風控警示（{'；'.join(reasons)}），建議檢查強贖條款或基本面。"
+    if "建議權證" in it.warrant_opportunity_signal:
+        return "⚡ 破前高權證機會", "母股剛突破前高且 CB 尚未過前高，具補漲動能，可搭配高流動性認購權證短線操作 1–3 天。"
+    if abs(it.stock_vs_conv_pct) <= 5.0:
+        return "🚨 價平頸線警戒", f"母股距轉換價 {it.stock_vs_conv_pct:+.1f}%（±5% 亮燈警戒區），溢價率 {it.premium_rate:+.1f}%，留意放量表態。"
+    if 5.0 < it.stock_vs_conv_pct <= 25.0:
+        return "🔥 強勢突破區", f"母股站穩轉換價之上 {it.stock_vs_conv_pct:+.1f}%，CBAS 實質槓桿 {it.effective_leverage:.2f}x。"
+    if -15.0 <= it.stock_vs_conv_pct < -5.0:
+        return "👀 逼近頸線觀察", f"母股距轉換價 {it.stock_vs_conv_pct:+.1f}%，逼近轉換價頸線。"
+    return "💎 折價債底區", f"母股低於轉換價 {it.stock_vs_conv_pct:+.1f}%，具百元債底保護優勢，溢價率 {it.premium_rate:+.1f}%。"
+
+
+def generate_watchlist_status_markdown(
+    watchlist_entries: dict[str, WatchlistEntry],
+    analytics_items: list[CBAnalytics],
+    trade_date: str,
+    executed_at: datetime,
+) -> str:
+    """Render cb_watchlist_status.md with valuation, radar signals, and skipped-target diagnostics."""
+    timestamp_str = executed_at.strftime("%Y-%m-%d %H:%M:%S %Z (UTC%z)")
+    subfolder = cb_publisher.get_gdrive_subfolder()
+    version = cb_publisher.get_project_version()
+
+    lines: list[str] = [
+        "# 台股可轉債（CB）收藏清單評價與狀態",
+        "",
+        f"- **產出時間 (Taiwan Time)**: `{timestamp_str}`",
+        f"- **資料交易日**: `{trade_date}`",
+        f"- **專案版本 / 歸檔路徑**: `{version}` (`AI_Hub/04_Output/{subfolder}/`)",
+        "",
+    ]
+
+    if not watchlist_entries:
+        lines.extend(
+            [
+                "## 目前清單狀態：📭 收藏清單為空",
+                "",
+                f"> `{DEFAULT_WATCHLIST_PATH}` 目前沒有任何有效標的，請加入 `cb_id,cb_name,conv_price,due_date,tcri` 後重新執行。",
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
+    by_cb_id = {it.cb_id: it for it in analytics_items if it.in_watchlist}
+    priced_items = [by_cb_id[cid] for cid in watchlist_entries if cid in by_cb_id]
+    missing_entries = [entry for cid, entry in watchlist_entries.items() if cid not in by_cb_id]
+
+    lines.extend(
+        [
+            "## 一、 自選清單追蹤總覽",
+            "",
+            f"- **清單總檔數**: `{len(watchlist_entries)}` 檔（成功取得即時市場報價：`{len(priced_items)}` 檔；暫缺報價／已下櫃：`{len(missing_entries)}` 檔）",
+            "",
+        ]
+    )
+
+    if priced_items:
+        lines.extend(
+            [
+                "| CB代號 | 名稱 | 母股 | CB價 | 轉換價 | 母股價 | 距轉換價 | Parity | 溢價率 | CBAS權利金 | 實質槓桿 | 強贖風險 | 頸線雷達 | 破前高/權證 | 評價與狀態 |",
+                "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | --- |",
+            ]
+        )
+        for it in priced_items:
+            status_label, _ = _classify_watchlist_valuation(it)
+            lines.append(
+                f"| {it.cb_id} | {it.cb_name} | {it.stock_id} | {it.cb_price:.2f} | {it.conv_price:.2f} | "
+                f"{it.stock_price:.2f} | {it.stock_vs_conv_pct:+.1f}% | {it.parity:.1f} | {it.premium_rate:+.1f}% | "
+                f"{it.cbas_premium:.2f} | {it.effective_leverage:.2f}x | {it.call_risk_status} | "
+                f"{it.neckline_status} | {it.warrant_opportunity_signal} | {status_label} |"
+            )
+        lines.extend(["", "## 二、 各收藏標的明細與操作判讀", ""])
+        for it in priced_items:
+            status_label, reason = _classify_watchlist_valuation(it)
+            lines.extend(
+                [
+                    f"### {it.cb_id} {it.cb_name}（母股：{it.stock_id}） — {status_label}",
+                    f"- **狀態判讀**: {reason}",
+                    (
+                        f"- **核心量化**: CB `{it.cb_price:.2f}`｜轉換價 `{it.conv_price:.2f}`｜母股 `{it.stock_price:.2f}`"
+                        f"（距轉換價 `{it.stock_vs_conv_pct:+.1f}%`）｜Parity `{it.parity:.1f}`｜溢價率 `{it.premium_rate:+.1f}%`｜動能分 `{it.momentum_score:.1f}`"
+                    ),
+                    (
+                        f"- **CBAS 與強贖**: TCRI `{it.tcri:.0f}`｜權利金 `{it.cbas_premium:.2f}`（每張 `{it.cbas_cost_per_lot:,.0f}` 元）｜"
+                        f"實質槓桿 `{it.effective_leverage:.2f}x`｜兩平股價 `{it.breakeven_price:.2f}`｜強贖風險 `{it.call_risk_status}`（近30日達標 `{it.days_above_130}` 日）"
+                    ),
+                    f"- **資料來源**: `{it.stock_source}`",
+                ]
+            )
+            if it.recommended_warrants:
+                w_txt = "；".join(
+                    f"`{w.warrant_id}` {w.warrant_name}（價 {w.close_price or 0:.2f} / 量 {w.volume_lots:,.0f}張 / 剩{w.days_to_maturity}天）"
+                    for w in it.recommended_warrants[:3]
+                )
+                lines.append(f"- **1-3 天高流動性權證候選**: {w_txt}")
+            lines.append("")
+
+    if missing_entries:
+        lines.extend(["## 三、 暫缺報價或已到期下櫃標的", ""])
+        for m in missing_entries:
+            lines.append(
+                f"- **{m.cb_id} {m.cb_name}**（參考轉換價 `{m.conv_price or 'N/A'}`｜到期日 `{m.due_date or 'N/A'}`）：目前公開行情來源查無有效收盤價，已依規則略過計價（不編造假價格）。"
+            )
+        lines.append("")
+
+    lines.append("> 本報告由 TW-CB-Bot 自動產出並歸檔，僅供研究追蹤參考。")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def generate_cb_error_log_markdown(
+    executed_at: datetime,
+    source_script: str,
+    exc: Exception,
+    tb_str: str,
+) -> str:
+    """Render cb_error_log.md when a fatal pipeline error occurs."""
+    timestamp_str = executed_at.strftime("%Y-%m-%d %H:%M:%S %Z (UTC%z)")
+    subfolder = cb_publisher.get_gdrive_subfolder()
+    return f"""# TW-CB-Bot Execution Error Log
+
+- **執行狀態 (Status)**: ❌ FAILED
+- **發生時間 (Taiwan Time)**: `{timestamp_str}`
+- **執行程式 (Script)**: `{source_script}`
+- **專案版本 / 目標資料夾**: `{cb_publisher.get_project_version()}` (`{subfolder}`)
+- **錯誤類型 (Exception Type)**: `{type(exc).__name__}`
+- **錯誤摘要 (Error Message)**: `{exc}`
+
+## 詳細堆疊追蹤 (Traceback)
+
+```text
+{tb_str.strip()}
+```
+"""
 
 
 def _split_sections_with_tables(md_text: str, max_len: int = 3500) -> list[dict[str, Any]]:
@@ -2536,41 +2702,96 @@ def run_weekly_pipeline(
     watchlist_path: str | Path = DEFAULT_WATCHLIST_PATH,
     output_dir: str | Path = ".",
     dry_run: bool = False,
+    mode: str = "all",
 ) -> int:
+    valid_modes = ("all", "weekly_only", "watchlist_only")
+    if mode not in valid_modes:
+        raise ValueError(f"Unsupported mode '{mode}'. Valid modes: {valid_modes}")
+
     executed_at = get_taiwan_now()
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     configure_matplotlib_chinese_font()
 
-    print(f"[{executed_at.isoformat()}] Starting TW-CB-Bot Weekly Master Pipeline...")
+    version = cb_publisher.get_project_version()
+    subfolder = cb_publisher.get_gdrive_subfolder()
+    print(
+        f"[{executed_at.isoformat()}] Starting TW-CB-Bot Weekly Master Pipeline "
+        f"(mode={mode}, version={version}, gdrive_subfolder={subfolder})..."
+    )
+
+    if os.environ.get("SIMULATE_ERROR", "").lower() in {"1", "true", "yes"}:
+        raise RuntimeError("Simulated execution error triggered by SIMULATE_ERROR.")
+
+    watchlist_entries = load_my_watchlist(watchlist_path)
     items, trade_date, _, _ = fetch_tpex_cb_market_data(
         watchlist_path=watchlist_path, executed_at=executed_at
     )
-    if not items:
+    if not items and mode != "watchlist_only":
         raise RuntimeError(
             "Unable to retrieve any valid CB market items from TPEx / yfinance."
         )
 
-    historical_cases = fetch_historical_called_cases()
-    report_md, ai_model = generate_gemini_weekly_report(
-        items=items, trade_date=trade_date, historical_cases=historical_cases
-    )
-
     ymd = trade_date.replace("-", "")
-    table_png = render_summary_table_png(items, out_dir / f"TW_CB_Table_{ymd}.png")
-    chart_png = render_dual_radar_chart_png(items, out_dir / f"TW_CB_Chart_{ymd}.png")
+    gdrive_uploads: list[tuple[str, str]] = []
+    gdrive_logs: list[dict[str, Any]] = []
+
+    watchlist_md = ""
+    if mode in ("all", "watchlist_only"):
+        watchlist_md = generate_watchlist_status_markdown(
+            watchlist_entries=watchlist_entries,
+            analytics_items=items,
+            trade_date=trade_date,
+            executed_at=executed_at,
+        )
+        (out_dir / "cb_watchlist_status.md").write_text(watchlist_md, encoding="utf-8")
+        gdrive_uploads.append(("cb_watchlist_status.md", watchlist_md))
+
+    report_md = ""
+    ai_model = "Watchlist-Mode"
+    if mode in ("all", "weekly_only"):
+        historical_cases = fetch_historical_called_cases()
+        report_md, ai_model = generate_gemini_weekly_report(
+            items=items, trade_date=trade_date, historical_cases=historical_cases
+        )
+        (out_dir / "cb_weekly_report.md").write_text(report_md, encoding="utf-8")
+        (out_dir / f"TW_CB_Weekly_Report_{ymd}.md").write_text(report_md, encoding="utf-8")
+        gdrive_uploads.insert(0, ("cb_weekly_report.md", report_md))
+
+    # Upload .md reports to Google Drive (CB_Radar/{PROJECT_VERSION} with YYYY-MM-DD_ prefix)
+    if not dry_run:
+        for base_name, md_content in gdrive_uploads:
+            res = cb_publisher.upload_markdown_to_gdrive(
+                base_filename=base_name,
+                content=md_content,
+                taiwan_now=executed_at,
+                subfolder=subfolder,
+            )
+            gdrive_logs.append(res)
+
+    chart_items = [it for it in items if it.in_watchlist] if mode == "watchlist_only" else items
+    if not chart_items:
+        chart_items = items
+
+    table_png = render_summary_table_png(chart_items, out_dir / f"TW_CB_Table_{ymd}.png")
+    chart_png = render_dual_radar_chart_png(chart_items, out_dir / f"TW_CB_Chart_{ymd}.png")
+
+    active_md = report_md or watchlist_md
+    active_title = (
+        f"台股可轉債（CB / CBAS）量化週報 — {trade_date}"
+        if mode != "watchlist_only"
+        else f"台股可轉債（CB）自選清單評價 — {trade_date}"
+    )
     html_path = render_interactive_html(
-        title=f"台股可轉債（CB / CBAS）量化週報 — {trade_date}",
-        subtitle=f"資料日：{trade_date} ｜ 追蹤標的：{len(items)} 檔 ｜ 生成模型：{ai_model}",
-        items=items,
-        report_md=report_md,
+        title=active_title,
+        subtitle=f"資料日：{trade_date} ｜ 追蹤標的：{len(chart_items)} 檔 ｜ 版本：{version} ｜ 生成模型：{ai_model}",
+        items=chart_items,
+        report_md=active_md,
         table_png_path=table_png,
         chart_png_path=chart_png,
         out_html_path=out_dir / f"TW_CB_Weekly_Report_{ymd}.html",
+        gdrive_logs=gdrive_logs,
     )
-
-    report_md_path = out_dir / f"TW_CB_Weekly_Report_{ymd}.md"
-    report_md_path.write_text(report_md, encoding="utf-8")
 
     report_url: str | None = None
     publisher_name = "Dry-Run"
@@ -2579,8 +2800,8 @@ def run_weekly_pipeline(
         webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
         send_discord_report(
             webhook_url=webhook_url,
-            report_title=f"台股可轉債量化週報 ({trade_date})",
-            report_md=report_md,
+            report_title=active_title,
+            report_md=active_md,
             table_png_path=table_png,
             chart_png_path=chart_png,
             report_url=report_url,
@@ -2588,19 +2809,57 @@ def run_weekly_pipeline(
         )
 
     print(
-        f"Done! trade_date={trade_date}, items={len(items)}, model={ai_model}, "
-        f"publisher={publisher_name}, url={report_url}"
+        f"Done! mode={mode}, trade_date={trade_date}, items={len(chart_items)}, model={ai_model}, "
+        f"gdrive_uploads={len(gdrive_logs)}, publisher={publisher_name}, url={report_url}"
     )
     return 0
 
 
-def main() -> int:
-    dry_run = "--dry-run" in sys.argv
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="TW-CB-Bot Weekly Master Pipeline (Discord + GitHub Pages + Google Drive)"
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("all", "weekly_only", "watchlist_only"),
+        default=os.environ.get("CB_PIPELINE_MODE", "all").strip().lower() or "all",
+        help="Pipeline mode: all, weekly_only, or watchlist_only.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Skip external publishing, Google Drive webhook, and Discord push.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    executed_at = get_taiwan_now()
     try:
-        return run_weekly_pipeline(dry_run=dry_run)
+        return run_weekly_pipeline(dry_run=args.dry_run, mode=args.mode)
     except Exception as exc:
         tb = traceback.format_exc()
         print(f"Weekly pipeline error: {exc}\n{tb}", file=sys.stderr)
+        err_md = generate_cb_error_log_markdown(
+            executed_at=executed_at,
+            source_script="cb_master_pipeline.py",
+            exc=exc,
+            tb_str=tb,
+        )
+        Path("cb_error_log.md").write_text(err_md, encoding="utf-8")
+        if not args.dry_run:
+            try:
+                cb_publisher.upload_markdown_to_gdrive(
+                    base_filename="cb_error_log.md",
+                    content=err_md,
+                    taiwan_now=executed_at,
+                )
+            except Exception as upload_exc:
+                print(
+                    f"[gdrive] Failed to upload cb_error_log.md: {upload_exc}",
+                    file=sys.stderr,
+                )
         return 1
 
 

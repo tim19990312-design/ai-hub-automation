@@ -7,7 +7,7 @@
 ### A. TW-CB-Bot（台股 CB / CBAS 量化分析與推播）
 - `cb_master_pipeline.py`: 週報主流水線。抓取 TPEx 每日行情表（`RSTA3104` / `RSta0113`）與公開轉債看板（`RSdrs001`）、`yfinance` 3 個月日 K、MOPS 民國年重訊與 Google News RSS 近 7 日新聞，計算 Parity、溢價率、±5% 轉換價頸線突破雷達、CBAS 權利金與實質槓桿、130% 強贖風險與動能評分；動態挑選最新 Gemini 模型並注入專家知識庫生成 5 大章節週報，繪製 16 欄結構表 PNG、雙雷達圖 PNG、手機互動 HTML，並以分章節 Rich Embeds（內嵌章節表格 PNG）＋ 2 張總結圖 ＋ 公開網址推播至 Discord。
 - `cb_single_analyzer.py`: 單一標的深度查詢引擎。支援 5 碼 CB 代號、4 碼母股代號或中文名稱，自動展開同母股最多 6 檔 CB，產出同規格 5 章節深度解析與圖表並推播至 Discord。
-- `cb_publisher.py`: 網頁發布模組。優先透過 GitHub REST API 將 `index.html`、`reports/weekly_{date}.html`、`single/{cb_id}_{ts}.html` 發布至 `gh-pages` 分支並啟用 GitHub Pages；若未設定則自動退回 Catbox / Litterbox / Bytebin / dpaste。
+- `cb_publisher.py`: 網頁與雲端雙軌發布模組。網頁優先透過 GitHub REST API 將 `index.html`、`reports/weekly_{date}.html`、`single/{cb_id}_{ts}.html` 發布至 `gh-pages` 分支並啟用 GitHub Pages；同時透過 `GDRIVE_WEBHOOK_URL` 將加上當天台灣日期前綴（`YYYY-MM-DD_`）的 `.md` 報告寫入 Google Drive 兩層子資料夾 `CB_Radar/{PROJECT_VERSION}`（預設 `PROJECT_VERSION = "v1.0"`，存於 `AI_Hub/04_Output/CB_Radar/v1.0/`）。
 - `knowledge_base.py` & `expert_posts/`: 無狀態環境的專家知識庫 RAG。每次執行自動同步 Git 追蹤的 `expert_posts/*.md`（或 `.txt`）進 SQLite `expert_knowledge.db`，依關鍵字擴展比對分數注入 Gemini 提示詞（週報上限 10 則、單股上限 8 則、最多 9,000 字）。
 - `my_watchlist.csv`: 個人自選清單（欄位：`cb_id,cb_name,conv_price,due_date,tcri`）。
 
@@ -20,8 +20,8 @@
 | --- | --- | --- |
 | `DISCORD_WEBHOOK_URL` | 建議必填 | Discord 頻道 Webhook 網址，接收 Rich Embeds、章節表格 PNG 與報告網址 |
 | `GEMINI_API_KEY` | 建議必填 | Google Gemini API 金鑰（未設時會自動退回規則式量化週報，確保流程不中斷） |
-| `GH_PAT` | 選填 | 若需跨 Repo 發布或權限受限時使用；同一 Repo 預設已直接使用 `secrets.GITHUB_TOKEN` 推送 `gh-pages` |
-| `GDRIVE_WEBHOOK_URL` | 保留 | 原有 `daily_run.yml` 使用的 Google Apps Script Webhook |
+| `GDRIVE_WEBHOOK_URL` | 建議必填 | Google Apps Script Webhook 網址，同時供 `daily_run.yml` 與 `TW-CB-Bot` 上傳報告（`TW-CB-Bot` 會帶入 `subfolder: "CB_Radar/{PROJECT_VERSION}"` 與 `YYYY-MM-DD_` 日期前綴） |
+| `GH_PAT` | 選填 | 若需跨 Repo 發布時使用；同一 Repo 預設已直接使用 `secrets.GITHUB_TOKEN` 推送 `gh-pages` |
 
 ## GitHub Actions Workflows
 

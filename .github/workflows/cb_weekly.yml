@@ -5,6 +5,19 @@ on:
     # UTC 10:30 Friday equals Taiwan Time (UTC+8) 18:30 every Friday
     - cron: "30 10 * * 5"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "執行模式（all：週報+收藏評價 / weekly_only：僅週報 / watchlist_only：僅收藏清單評價）"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - weekly_only
+          - watchlist_only
+
+env:
+  PROJECT_VERSION: "v1.0"
 
 permissions:
   contents: write
@@ -39,10 +52,12 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GDRIVE_WEBHOOK_URL: ${{ secrets.GDRIVE_WEBHOOK_URL }}
           GITHUB_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ secrets.GITHUB_REPO || github.repository }}
+          CB_PIPELINE_MODE: ${{ inputs.mode || 'all' }}
           MPLCONFIGDIR: ${{ runner.temp }}/.mplconfig
-        run: python cb_master_pipeline.py
+        run: python cb_master_pipeline.py --mode "$CB_PIPELINE_MODE"
 
       - name: Upload generated CB weekly artifacts
         if: always()
@@ -53,4 +68,7 @@ jobs:
             TW_CB_*.png
             TW_CB_*.html
             TW_CB_*.md
+            cb_weekly_report.md
+            cb_watchlist_status.md
+            cb_error_log.md
           if-no-files-found: ignore

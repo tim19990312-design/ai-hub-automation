@@ -1,14 +1,144 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
-REQUEST_TIMEOUT_SECONDS = 25
+REQUEST_TIMEOUT_SECONDS = 30
 GH_PAGES_BRANCH = "gh-pages"
+
+PROJECT_NAME = "CB_Radar"
+DEFAULT_PROJECT_VERSION = "v1.0"
+PROJECT_VERSION = (
+    os.environ.get("PROJECT_VERSION", DEFAULT_PROJECT_VERSION).strip()
+    or DEFAULT_PROJECT_VERSION
+)
+
+
+def get_taiwan_now() -> datetime:
+    """Return current datetime in Taiwan timezone (UTC+8)."""
+    try:
+        tz = ZoneInfo("Asia/Taipei")
+    except ZoneInfoNotFoundError:
+        tz = timezone(timedelta(hours=8), name="Asia/Taipei")
+    return datetime.now(tz)
+
+
+def get_project_version() -> str:
+    """Return configured project version (env PROJECT_VERSION overrides default)."""
+    return (
+        os.environ.get("PROJECT_VERSION", PROJECT_VERSION).strip()
+        or DEFAULT_PROJECT_VERSION
+    )
+
+
+def get_gdrive_subfolder(
+    project_name: str = PROJECT_NAME,
+    project_version: str | None = None,
+) -> str:
+    """Return two-level Google Drive subfolder path: '<PROJECT_NAME>/<PROJECT_VERSION>'."""
+    ver = (project_version or get_project_version()).strip() or DEFAULT_PROJECT_VERSION
+    clean_proj = project_name.strip().strip("/") or PROJECT_NAME
+    clean_ver = ver.strip("/")
+    return f"{clean_proj}/{clean_ver}"
+
+
+def build_dated_filename(
+    base_filename: str,
+    taiwan_now: datetime | None = None,
+) -> str:
+    """Prepend Taiwan YYYY-MM-DD_ prefix to filename to preserve historical archives."""
+    clean_name = Path(base_filename).name.strip()
+    now_tw = taiwan_now or get_taiwan_now()
+    date_prefix = now_tw.strftime("%Y-%m-%d_")
+    if clean_name.startswith(date_prefix):
+        return clean_name
+    # Also avoid double date prefix if already formatted with another YYYY-MM-DD_
+    if len(clean_name) > 11 and clean_name[4] == "-" and clean_name[7] == "-" and clean_name[10] == "_":
+        if clean_name[:4].isdigit() and clean_name[5:7].isdigit() and clean_name[8:10].isdigit():
+            return clean_name
+    return f"{date_prefix}{clean_name}"
+
+
+def upload_markdown_to_gdrive(
+    base_filename: str,
+    content: str,
+    taiwan_now: datetime | None = None,
+    webhook_url: str | None = None,
+    subfolder: str | None = None,
+) -> dict[str, Any]:
+    """Upload Markdown report to Google Apps Script Webhook with dated filename and subfolder."""
+    target_url = (
+        webhook_url
+        if webhook_url is not None
+        else os.environ.get("GDRIVE_WEBHOOK_URL", "")
+    ).strip()
+    dated_filename = build_dated_filename(base_filename, taiwan_now=taiwan_now)
+    target_subfolder = (subfolder or get_gdrive_subfolder()).strip().strip("/")
+
+    if not target_url:
+        print(
+            f"[gdrive] GDRIVE_WEBHOOK_URL not set; skipped upload for "
+            f"{target_subfolder}/{dated_filename}."
+        )
+        return {
+            "ok": False,
+            "skipped": True,
+            "filename": dated_filename,
+            "subfolder": target_subfolder,
+            "reason": "GDRIVE_WEBHOOK_URL missing",
+        }
+
+    if not target_url.startswith(("https://", "http://")):
+        raise ValueError("GDRIVE_WEBHOOK_URL must be a valid HTTP/HTTPS URL.")
+
+    payload = {
+        "filename": dated_filename,
+        "content": content,
+        "subfolder": target_subfolder,
+    }
+    response = requests.post(
+        target_url,
+        json=payload,
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+
+    resp_text = (response.text or "").strip()
+    # Validate Apps Script JSON error payloads even if HTTP 200 is returned
+    if resp_text.startswith("{"):
+        try:
+            resp_json = json.loads(resp_text)
+            if isinstance(resp_json, dict):
+                status_val = str(resp_json.get("status", "")).lower()
+                if status_val in {"error", "failed"} or resp_json.get("ok") is False:
+                    raise RuntimeError(
+                        f"Google Apps Script returned error: {resp_text[:300]}"
+                    )
+        except json.JSONDecodeError:
+            pass
+
+    print(
+        f"[gdrive] Uploaded '{dated_filename}' to subfolder '{target_subfolder}' "
+        f"(HTTP {response.status_code})."
+    )
+    if resp_text:
+        print(f"[gdrive] Webhook response: {resp_text[:300]}")
+
+    return {
+        "ok": True,
+        "skipped": False,
+        "status_code": response.status_code,
+        "filename": dated_filename,
+        "subfolder": target_subfolder,
+        "response": resp_text[:300],
+    }
 
 
 def _github_headers(token: str) -> dict[str, str]:
