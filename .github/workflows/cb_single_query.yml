@@ -8,6 +8,9 @@ on:
         required: true
         type: string
 
+env:
+  PROJECT_VERSION: "v1.0"
+
 permissions:
   contents: write
   pages: write
@@ -41,6 +44,7 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GDRIVE_WEBHOOK_URL: ${{ secrets.GDRIVE_WEBHOOK_URL }}
           GITHUB_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ secrets.GITHUB_REPO || github.repository }}
           CB_QUERY: ${{ inputs.query }}
@@ -56,4 +60,6 @@ jobs:
             TW_CB_Single_*.png
             TW_CB_Single_*.html
             TW_CB_Single_*.md
+            cb_single_*.md
+            cb_error_log.md
           if-no-files-found: ignore

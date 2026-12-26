@@ -435,5 +435,151 @@ class TestBreakoutAndWarrantScreener(unittest.TestCase):
         self.assertGreater(picks[0].est_leverage or 0.0, 2.0)
 
 
+class TestGDriveSubfolderAndWatchlistArchive(unittest.TestCase):
+    def test_subfolder_and_dated_filename(self) -> None:
+        tw_dt = datetime(2026, 12, 26, 18, 30, tzinfo=timezone(timedelta(hours=8)))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(cb_publisher.get_project_version(), "v1.0")
+            self.assertEqual(cb_publisher.get_gdrive_subfolder(), "CB_Radar/v1.0")
+
+        with patch.dict(os.environ, {"PROJECT_VERSION": "v2.3"}, clear=True):
+            self.assertEqual(cb_publisher.get_project_version(), "v2.3")
+            self.assertEqual(cb_publisher.get_gdrive_subfolder(), "CB_Radar/v2.3")
+
+        self.assertEqual(
+            cb_publisher.build_dated_filename("cb_weekly_report.md", taiwan_now=tw_dt),
+            "2026-12-26_cb_weekly_report.md",
+        )
+        self.assertEqual(
+            cb_publisher.build_dated_filename("2026-12-26_cb_weekly_report.md", taiwan_now=tw_dt),
+            "2026-12-26_cb_weekly_report.md",
+        )
+
+    def test_upload_markdown_to_gdrive_payload_and_error_handling(self) -> None:
+        tw_dt = datetime(2026, 12, 26, 18, 30, tzinfo=timezone(timedelta(hours=8)))
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = '{"status":"success","path":"AI_Hub/04_Output/CB_Radar/v1.0/2026-12-26_cb_weekly_report.md"}'
+        mock_resp.raise_for_status.return_value = None
+
+        with (
+            patch.dict(
+                os.environ,
+                {"GDRIVE_WEBHOOK_URL": "https://script.google.com/macros/s/abc/exec"},
+                clear=True,
+            ),
+            patch.object(cb_publisher.requests, "post", return_value=mock_resp) as mock_post,
+        ):
+            res = cb_publisher.upload_markdown_to_gdrive(
+                base_filename="cb_weekly_report.md",
+                content="# Weekly CB Report",
+                taiwan_now=tw_dt,
+            )
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["filename"], "2026-12-26_cb_weekly_report.md")
+        self.assertEqual(res["subfolder"], "CB_Radar/v1.0")
+        sent_json = mock_post.call_args.kwargs["json"]
+        self.assertEqual(
+            sent_json,
+            {
+                "filename": "2026-12-26_cb_weekly_report.md",
+                "content": "# Weekly CB Report",
+                "subfolder": "CB_Radar/v1.0",
+            },
+        )
+
+        # Apps Script logical error JSON must raise
+        err_resp = MagicMock()
+        err_resp.status_code = 200
+        err_resp.text = '{"status":"error","message":"Permission denied"}'
+        err_resp.raise_for_status.return_value = None
+        with (
+            patch.dict(
+                os.environ,
+                {"GDRIVE_WEBHOOK_URL": "https://script.google.com/macros/s/abc/exec"},
+                clear=True,
+            ),
+            patch.object(cb_publisher.requests, "post", return_value=err_resp),
+        ):
+            with self.assertRaises(RuntimeError):
+                cb_publisher.upload_markdown_to_gdrive(
+                    base_filename="cb_weekly_report.md",
+                    content="# Fail",
+                    taiwan_now=tw_dt,
+                )
+
+    def test_generate_watchlist_status_markdown_and_error_log_upload(self) -> None:
+        tw_dt = datetime(2026, 12, 26, 18, 30, tzinfo=timezone(timedelta(hours=8)))
+        wl = {
+            "62746": master.WatchlistEntry("62746", "台燿六", 170.0, "2028-09-10", 5.0),
+            "99991": master.WatchlistEntry("99991", "下櫃測試", 100.0, "2026-01-01", 5.0),
+        }
+        item = master.CBAnalytics(
+            cb_id="62746",
+            cb_name="台燿六",
+            stock_id="6274",
+            stock_name="台燿",
+            in_watchlist=True,
+            tcri=5.0,
+            trade_date="2026-12-25",
+            cb_price=118.5,
+            cb_volume=280.0,
+            conv_price=170.0,
+            due_date="2028-09-10",
+            years_to_maturity=2.7,
+            call_start_date="",
+            delist_date="",
+            outstanding_pct=88.0,
+            stock_price=175.0,
+            ma20=168.0,
+            vol_ratio=1.8,
+            stock_source="yfinance (6274.TWO)",
+            parity=102.94,
+            premium_rate=15.11,
+            stock_vs_conv_pct=2.94,
+            neckline_status="🚨頸線亮燈警戒",
+            annual_opt_rate=2.7,
+            cbas_time_cost=7.29,
+            cbas_premium=25.79,
+            cbas_cost_per_lot=25790.0,
+            nominal_leverage=3.88,
+            effective_leverage=3.99,
+            breakeven_price=213.84,
+            call_threshold=221.0,
+            days_above_130=0,
+            call_risk_status="安全",
+            momentum_score=72.5,
+        )
+        md = master.generate_watchlist_status_markdown(
+            watchlist_entries=wl,
+            analytics_items=[item],
+            trade_date="2026-12-25",
+            executed_at=tw_dt,
+        )
+        self.assertIn("62746", md)
+        self.assertIn("99991", md)
+        self.assertIn("CB_Radar/v1.0", md)
+        self.assertIn("🚨 價平頸線警戒", md)
+
+        # Simulated fatal error in main() must upload 2026-12-26_cb_error_log.md to CB_Radar/v1.0
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_cwd = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                with (
+                    patch.dict(os.environ, {"SIMULATE_ERROR": "true"}, clear=False),
+                    patch.object(master, "get_taiwan_now", return_value=tw_dt),
+                    patch.object(cb_publisher, "upload_markdown_to_gdrive") as mock_up,
+                ):
+                    rc = master.main(["--mode", "all"])
+                self.assertEqual(rc, 1)
+                self.assertTrue((Path(tmpdir) / "cb_error_log.md").exists())
+                mock_up.assert_called_once()
+                self.assertEqual(mock_up.call_args.kwargs["base_filename"], "cb_error_log.md")
+            finally:
+                os.chdir(orig_cwd)
+
+
 if __name__ == "__main__":
     unittest.main()

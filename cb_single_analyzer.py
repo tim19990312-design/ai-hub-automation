@@ -320,10 +320,30 @@ def run_single_analysis(
 
     md_path = out_dir / f"TW_CB_Single_{primary_id}_{ts_tag}.md"
     md_path.write_text(report_md, encoding="utf-8")
+    (out_dir / f"cb_single_{primary_id}.md").write_text(report_md, encoding="utf-8")
 
+    gdrive_logs: list[dict] = []
     report_url: str | None = None
     publisher_name = "Dry-Run"
     if not dry_run:
+        gdrive_logs.append(
+            cb_publisher.upload_markdown_to_gdrive(
+                base_filename=f"cb_single_{primary_id}.md",
+                content=report_md,
+                taiwan_now=executed_at,
+            )
+        )
+        # Re-render HTML with Google Drive diagnostics if any
+        html_path = master.render_interactive_html(
+            title=f"台股 CB 單一標的深度解析 — {query}（{items[0].cb_id} {items[0].cb_name}）",
+            subtitle=f"資料日：{trade_date} ｜ 展開檔數：{len(items)} 檔 ｜ 版本：{cb_publisher.get_project_version()} ｜ 生成模型：{ai_model}",
+            items=items,
+            report_md=report_md,
+            table_png_path=table_png,
+            chart_png_path=chart_png,
+            out_html_path=out_dir / f"TW_CB_Single_{primary_id}_{ts_tag}.html",
+            gdrive_logs=gdrive_logs,
+        )
         report_url, publisher_name = cb_publisher.publish_single_report(
             html_path, primary_id, ts_tag
         )
@@ -340,7 +360,7 @@ def run_single_analysis(
 
     print(
         f"Single analysis done! query={query}, matched={len(items)}, model={ai_model}, "
-        f"publisher={publisher_name}, url={report_url}"
+        f"gdrive_uploads={len(gdrive_logs)}, publisher={publisher_name}, url={report_url}"
     )
     return 0
 
@@ -354,11 +374,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    executed_at = master.get_taiwan_now()
     try:
         return run_single_analysis(query=args.query, dry_run=args.dry_run)
     except Exception as exc:
         tb = traceback.format_exc()
         print(f"Single analysis error: {exc}\n{tb}", file=sys.stderr)
+        err_md = master.generate_cb_error_log_markdown(
+            executed_at=executed_at,
+            source_script="cb_single_analyzer.py",
+            exc=exc,
+            tb_str=tb,
+        )
+        Path("cb_error_log.md").write_text(err_md, encoding="utf-8")
+        if not args.dry_run:
+            try:
+                cb_publisher.upload_markdown_to_gdrive(
+                    base_filename="cb_error_log.md",
+                    content=err_md,
+                    taiwan_now=executed_at,
+                )
+            except Exception as upload_exc:
+                print(
+                    f"[gdrive] Failed to upload cb_error_log.md: {upload_exc}",
+                    file=sys.stderr,
+                )
         return 1
 
 
