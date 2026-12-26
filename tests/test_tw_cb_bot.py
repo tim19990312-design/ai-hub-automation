@@ -317,5 +317,123 @@ class TestGeminiSelectorSingleMatchAndPublisher(unittest.TestCase):
         self.assertEqual(name2, "Catbox")
 
 
+class TestBreakoutAndWarrantScreener(unittest.TestCase):
+    def test_detect_prior_high_requires_10pct_pullback(self) -> None:
+        # Wave 1: 120 -> 105 (-12.5%, qualifies), then recovers to 122
+        closes = [100, 110, 120, 115, 108, 105, 112, 118, 122]
+        dates = [f"2026-11-{i+1:02d}" for i in range(len(closes))]
+        peak, p_date, pb = master.detect_prior_high_with_pullback(
+            closes, dates, min_pullback_pct=10.0
+        )
+        self.assertEqual(peak, 120.0)
+        self.assertEqual(p_date, "2026-11-03")
+        self.assertAlmostEqual(pb or 0.0, -12.5, places=2)
+
+        # Shallow 5% pullback should NOT trigger 10% prior high
+        shallow = [100, 110, 120, 116, 114, 117, 122]
+        peak2, _, _ = master.detect_prior_high_with_pullback(
+            shallow, min_pullback_pct=10.0
+        )
+        self.assertIsNone(peak2)
+
+    def test_evaluate_breakout_and_cb_lag_signal(self) -> None:
+        stock_closes = [100, 112, 120, 112, 104, 110, 116, 119, 123]
+        stock_dates = [f"2026-12-{i+1:02d}" for i in range(len(stock_closes))]
+        # CB peaked at 130, dropped to 114 (-12.3%), currently 126 (< 130, hasn't broken prior high!)
+        cb_closes = [110, 122, 130, 120, 114, 118, 122, 124, 126]
+        cb_dates = [f"2026-12-{i+1:02d}" for i in range(len(cb_closes))]
+
+        res = master.evaluate_breakout_and_cb_lag(
+            stock_price=123.0,
+            stock_closes=stock_closes,
+            stock_dates=stock_dates,
+            cb_price=126.0,
+            cb_closes=cb_closes,
+            cb_dates=cb_dates,
+        )
+        self.assertTrue(res["stock_just_broke_prev_high"])
+        self.assertTrue(res["cb_not_broken_prev_high"])
+        self.assertEqual(res["warrant_opportunity_signal"], "⚡母股破前高・CB未過(建議權證)")
+
+        # If CB already broke 130 -> 133, should NOT advise catch-up warrant
+        res_synced = master.evaluate_breakout_and_cb_lag(
+            stock_price=123.0,
+            stock_closes=stock_closes,
+            stock_dates=stock_dates,
+            cb_price=133.0,
+            cb_closes=cb_closes,
+            cb_dates=cb_dates,
+        )
+        self.assertFalse(res_synced["cb_not_broken_prev_high"])
+        self.assertEqual(res_synced["warrant_opportunity_signal"], "▲母股破前高(CB已同步)")
+
+    def test_filter_short_term_liquid_warrants(self) -> None:
+        now_dt = datetime(2026, 12, 26, 14, 0, tzinfo=timezone(timedelta(hours=8)))
+        mock_records = [
+            # Ideal liquid call warrant (~95 days left, near ATM, 850 lots)
+            {
+                "權證代號": "081234",
+                "權證簡稱": "台燿群益64購01",
+                "標的代號": "6274",
+                "權證類型": "認購",
+                "收盤價": "1.25",
+                "成交張數": "850",
+                "最新履約價": "178.0",
+                "最新行使比例": "0.10",
+                "到期日": "2027-03-31",
+                "_market": "TPEx",
+            },
+            # Put warrant -> excluded
+            {
+                "權證代號": "089999",
+                "權證簡稱": "台燿元大64售01",
+                "標的代號": "6274",
+                "權證類型": "認售",
+                "收盤價": "1.10",
+                "成交張數": "1200",
+                "最新履約價": "170.0",
+                "最新行使比例": "0.10",
+                "到期日": "2027-03-31",
+                "_market": "TPEx",
+            },
+            # Too close to expiry (<45 days) -> excluded
+            {
+                "權證代號": "081111",
+                "權證簡稱": "台燿凱基61購02",
+                "標的代號": "6274",
+                "權證類型": "認購",
+                "收盤價": "0.80",
+                "成交張數": "600",
+                "最新履約價": "175.0",
+                "最新行使比例": "0.10",
+                "到期日": "2027-01-15",
+                "_market": "TPEx",
+            },
+            # Too illiquid (10 lots) -> excluded
+            {
+                "權證代號": "082222",
+                "權證簡稱": "台燿富邦65購01",
+                "標的代號": "6274",
+                "權證類型": "認購",
+                "收盤價": "1.05",
+                "成交張數": "10",
+                "最新履約價": "175.0",
+                "最新行使比例": "0.10",
+                "到期日": "2027-04-30",
+                "_market": "TPEx",
+            },
+        ]
+        picks = master.filter_short_term_liquid_warrants(
+            stock_id="6274",
+            stock_price=175.0,
+            executed_at=now_dt,
+            market_records=mock_records,
+        )
+        self.assertEqual(len(picks), 1)
+        self.assertEqual(picks[0].warrant_id, "081234")
+        self.assertEqual(picks[0].volume_lots, 850.0)
+        self.assertGreater(picks[0].est_leverage or 0.0, 2.0)
+
+
 if __name__ == "__main__":
     unittest.main()
