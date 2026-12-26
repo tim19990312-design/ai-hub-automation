@@ -57,11 +57,14 @@ HTTP_HEADERS = {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
     "Referer": "https://www.tpex.org.tw/",
 }
 
 TPEX_BASE_HEAD_URL = "https://www.tpex.org.tw/zh-tw/"
+TPEX_OPENAPI_SWAGGER_URL = "https://www.tpex.org.tw/openapi/swagger.json"
+TPEX_OPENAPI_BASE_URL = "https://www.tpex.org.tw/openapi/v1"
 TPEX_CB_DAILY_RSTA3104 = (
     "https://www.tpex.org.tw/storage/bond_zone/tradeinfo/cb/{year}/{ym}/RSTA3104.{ymd}-C.csv"
 )
@@ -143,7 +146,7 @@ RUNTIME_DIAGNOSTICS: list[str] = []
 def _record_diag(msg: str) -> None:
     clean = str(msg).strip()
     print(clean)
-    if len(RUNTIME_DIAGNOSTICS) < 40:
+    if len(RUNTIME_DIAGNOSTICS) < 120:
         RUNTIME_DIAGNOSTICS.append(clean[:240])
 
 
@@ -438,8 +441,10 @@ def _download_tpex_csv_rows(url: str, timeout: int = REQUEST_TIMEOUT_SECONDS) ->
             text_utf8 = resp.content.decode("utf-8", errors="replace")
             if "代號" in text_utf8 or "名稱" in text_utf8:
                 text = text_utf8
-        if "<html" in text[:400].lower():
-            _record_diag(f"[tpex] HTML response for {short_name}")
+        if "<html" in text[:400].lower() or "<!doctype" in text[:400].lower():
+            m_title = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+            snippet = (m_title.group(1).strip() if m_title else text[:100].replace("\n", " "))
+            _record_diag(f"[tpex] HTML response for {short_name}: {snippet[:90]}")
             return None
         rows = [[_clean_csv_cell(c) for c in row] for row in csv.reader(io.StringIO(text))]
         if len(rows) < 3:
@@ -602,10 +607,111 @@ def parse_tpex_dashboard_csv(rows: list[list[str]]) -> dict[str, TPExDashboardIn
     return dashboard
 
 
+def _fetch_tpex_openapi_cb_fallback(
+    base_dt: datetime,
+) -> tuple[dict[str, TPExDailyQuote], dict[str, TPExDashboardInfo], str]:
+    """Discover and fetch CB daily quotes & public info from TPEx Official OpenAPI JSON."""
+    quotes: dict[str, TPExDailyQuote] = {}
+    dashboard: dict[str, TPExDashboardInfo] = {}
+    found_date = ""
+
+    try:
+        r_sw = requests.get(
+            TPEX_OPENAPI_SWAGGER_URL, headers=HTTP_HEADERS, timeout=15, verify=False
+        )
+        if r_sw.status_code != 200:
+            _record_diag(f"[tpex-openapi] swagger HTTP {r_sw.status_code}")
+            return quotes, dashboard, found_date
+        sw_text = r_sw.text.strip()
+        if not sw_text.startswith("{"):
+            _record_diag(f"[tpex-openapi] Non-JSON swagger response: {sw_text[:80]}")
+            return quotes, dashboard, found_date
+        paths = r_sw.json().get("paths", {}) or {}
+        cb_paths: list[tuple[str, str]] = []
+        for p_path, p_obj in paths.items():
+            summary = str((p_obj.get("get") or {}).get("summary", ""))
+            low_p = p_path.lower()
+            if any(k in summary for k in ("轉換公司債", "轉(交)換公司債", "可轉債")) or any(
+                k in low_p for k in ("_cb_", "cb_", "conv_bond", "rsdrs", "rsta3104")
+            ):
+                cb_paths.append((p_path, summary))
+        _record_diag(f"[tpex-openapi] Discovered {len(cb_paths)} CB endpoints: {[p for p, _ in cb_paths[:8]]}")
+
+        for p_path, summary in cb_paths:
+            full_url = f"https://www.tpex.org.tw/openapi{p_path}" if p_path.startswith("/v1") else f"{TPEX_OPENAPI_BASE_URL}{p_path}"
+            try:
+                r_ep = requests.get(full_url, headers=HTTP_HEADERS, timeout=15, verify=False)
+                if r_ep.status_code != 200:
+                    continue
+                data = r_ep.json()
+                if not isinstance(data, list) or not data:
+                    continue
+                sample_keys = list(data[0].keys())[:10] if isinstance(data[0], dict) else []
+                _record_diag(f"[tpex-openapi] {p_path} ({summary[:25]}): {len(data)} rows, keys={sample_keys}")
+
+                for rec in data:
+                    if not isinstance(rec, dict):
+                        continue
+                    cid = _pick_field(
+                        rec,
+                        ("BondCode", "Code", "SecuritiesCompanyCode", "債券代號", "轉換公司債代號", "代號"),
+                    )
+                    if not re.match(r"^[0-9A-Za-z]{5,6}$", cid):
+                        continue
+                    cname = _pick_field(rec, ("BondName", "Name", "債券簡稱", "簡稱", "名稱")) or cid
+                    t_date_raw = _pick_field(rec, ("Date", "TradingDate", "資料日期", "日期"))
+                    t_date = parse_roc_or_iso_date(t_date_raw) or base_dt.strftime("%Y-%m-%d")
+
+                    close_p = parse_float(_pick_field(rec, ("Close", "ClosingPrice", "收盤", "收盤價")))
+                    ref_p = parse_float(_pick_field(rec, ("ReferencePrice", "RefPrice", "參考價", "日參考價")))
+                    eff_p = close_p if (close_p and close_p > 0) else ref_p
+                    if eff_p and eff_p > 0 and cid not in quotes:
+                        vol_gen = parse_float(
+                            _pick_field(rec, ("TradeVolume", "TradingUnits", "Volume", "一般交易成交張數", "成交張數", "單位"))
+                        ) or 0.0
+                        vol_neg = parse_float(_pick_field(rec, ("NegotiatedVolume", "議價交易成交張數"))) or 0.0
+                        quotes[cid] = TPExDailyQuote(
+                            cb_id=cid,
+                            cb_name=cname,
+                            cb_price=eff_p,
+                            ref_price=ref_p,
+                            cb_volume=vol_gen + vol_neg,
+                            trade_date=t_date,
+                        )
+                        if not found_date:
+                            found_date = t_date
+
+                    conv_p = parse_float(_pick_field(rec, ("ConversionPrice", "LatestConversionPrice", "最新轉換價格", "轉換價格", "轉換價")))
+                    if conv_p and conv_p > 0 and cid not in dashboard:
+                        sid = _pick_field(rec, ("UnderlyingStockCode", "CompanyCode", "標的股代號", "發行公司代號", "股票代號")) or cid[:4]
+                        due = parse_roc_or_iso_date(_pick_field(rec, ("MaturityDate", "DueDate", "到期日")))
+                        call_s = parse_roc_or_iso_date(_pick_field(rec, ("CallStartDate", "強制贖回起日", "強贖起日")))
+                        delist = parse_roc_or_iso_date(_pick_field(rec, ("DelistDate", "終止櫃檯買賣日", "終止掛牌日")))
+                        out_pct = parse_float(_pick_field(rec, ("OutstandingRatio", "流通在外餘額比率", "餘額比率")))
+                        ref_stk = parse_float(_pick_field(rec, ("RefStockPrice", "參考股價")))
+                        dashboard[cid] = TPExDashboardInfo(
+                            cb_id=cid,
+                            cb_name=cname,
+                            stock_id=sid,
+                            conv_price=conv_p,
+                            due_date=due,
+                            call_start_date=call_s,
+                            delist_date=delist,
+                            outstanding_pct=out_pct,
+                            ref_stock_price=ref_stk,
+                        )
+            except Exception as ep_exc:
+                _record_diag(f"[tpex-openapi] {p_path} error: {type(ep_exc).__name__}")
+    except Exception as exc:
+        _record_diag(f"[tpex-openapi] Swagger failed: {type(exc).__name__}: {str(exc)[:80]}")
+
+    return quotes, dashboard, found_date
+
+
 def _fetch_finmind_cb_fallback(
     base_dt: datetime,
 ) -> tuple[dict[str, TPExDailyQuote], dict[str, TPExDashboardInfo], str]:
-    """Fallback to FinMind public CB datasets if TPEx CSV endpoints are unavailable."""
+    """Fallback to FinMind public CB datasets if TPEx endpoints are unavailable."""
     quotes: dict[str, TPExDailyQuote] = {}
     dashboard: dict[str, TPExDashboardInfo] = {}
     found_date = ""
@@ -620,7 +726,8 @@ def _fetch_finmind_cb_fallback(
         )
         if r_info.status_code == 200:
             payload = r_info.json()
-            for item in payload.get("data", []) or []:
+            rows_info = payload.get("data", []) or []
+            for item in rows_info:
                 cid = str(item.get("cb_id", "")).strip()
                 cp = parse_float(item.get("ConversionPrice") or item.get("InitialPricePerShare"))
                 if cid and cp and cp > 0:
@@ -638,8 +745,11 @@ def _fetch_finmind_cb_fallback(
                         outstanding_pct=None,
                         ref_stock_price=None,
                     )
-            if dashboard:
-                _record_diag(f"[finmind] Loaded {len(dashboard)} CB info records")
+            _record_diag(
+                f"[finmind] Info HTTP 200: {len(dashboard)} parsed (msg={payload.get('msg', 'ok')})"
+            )
+        else:
+            _record_diag(f"[finmind] Info HTTP {r_info.status_code}: {r_info.text[:80]}")
     except Exception as exc:
         _record_diag(f"[finmind] Info error: {type(exc).__name__}")
 
@@ -653,7 +763,8 @@ def _fetch_finmind_cb_fallback(
             verify=False,
         )
         if r_daily.status_code == 200:
-            rows = r_daily.json().get("data", []) or []
+            payload_d = r_daily.json()
+            rows = payload_d.get("data", []) or []
             if rows:
                 latest_dt = max(str(r.get("date", "")) for r in rows if r.get("date"))
                 found_date = latest_dt
@@ -673,8 +784,11 @@ def _fetch_finmind_cb_fallback(
                         cb_volume=cvol,
                         trade_date=latest_dt,
                     )
-                if quotes:
-                    _record_diag(f"[finmind] Loaded {len(quotes)} daily quotes from {latest_dt}")
+                _record_diag(f"[finmind] Loaded {len(quotes)} daily quotes from {latest_dt}")
+            else:
+                _record_diag(f"[finmind] Daily HTTP 200 empty (msg={payload_d.get('msg', '')})")
+        else:
+            _record_diag(f"[finmind] Daily HTTP {r_daily.status_code}: {r_daily.text[:80]}")
     except Exception as exc:
         _record_diag(f"[finmind] Daily error: {type(exc).__name__}")
 
@@ -730,6 +844,15 @@ def fetch_tpex_trading_day_csvs(
 
         if daily_quotes and dashboard:
             break
+
+    if not daily_quotes or not dashboard:
+        oa_quotes, oa_dash, oa_date = _fetch_tpex_openapi_cb_fallback(base_dt)
+        if not daily_quotes and oa_quotes:
+            daily_quotes = oa_quotes
+            if not found_date:
+                found_date = oa_date
+        if not dashboard and oa_dash:
+            dashboard = oa_dash
 
     if not daily_quotes or not dashboard:
         fm_quotes, fm_dash, fm_date = _fetch_finmind_cb_fallback(base_dt)
@@ -2105,36 +2228,50 @@ def generate_gemini_weekly_report(
 ```
 """
 
-    try:
-        client = genai.Client(api_key=api_key)
-        candidates = select_candidate_gemini_models(client)
-        if not candidates:
-            candidates = ["gemini-3-flash-preview", "gemini-3.0-flash", "gemini-2.5-flash"]
-        _record_diag(f"[gemini] Candidate models: {candidates[:8]}")
-        gen_cfg = (
-            genai_types.GenerateContentConfig(temperature=0.25)
-            if genai_types is not None and hasattr(genai_types, "GenerateContentConfig")
-            else None
-        )
-        for model_name in candidates[:8]:
-            try:
-                if gen_cfg is not None:
-                    response = client.models.generate_content(
-                        model=model_name, contents=prompt, config=gen_cfg
+    clean_key = api_key.strip().strip('"').strip("'")
+    client_modes: list[tuple[str, dict[str, Any]]] = [("AIStudio", {"api_key": clean_key})]
+    if clean_key.startswith("AQ."):
+        client_modes.append(("VertexExpress", {"vertexai": True, "api_key": clean_key}))
+
+    gen_cfg = (
+        genai_types.GenerateContentConfig(temperature=0.25)
+        if genai_types is not None and hasattr(genai_types, "GenerateContentConfig")
+        else None
+    )
+
+    for mode_label, client_kwargs in client_modes:
+        try:
+            client = genai.Client(**client_kwargs)
+            candidates = select_candidate_gemini_models(client)
+            if not candidates:
+                candidates = ["gemini-3-flash-preview", "gemini-3.0-flash", "gemini-2.5-flash"]
+            _record_diag(f"[gemini:{mode_label}] Candidate models: {candidates[:8]}")
+            for model_name in candidates[:8]:
+                try:
+                    if gen_cfg is not None:
+                        response = client.models.generate_content(
+                            model=model_name, contents=prompt, config=gen_cfg
+                        )
+                    else:
+                        response = client.models.generate_content(model=model_name, contents=prompt)
+                    text = str(getattr(response, "text", "") or "").strip()
+                    if text:
+                        _record_diag(
+                            f"[gemini:{mode_label}] Generated report with model: {model_name} ({len(text)} chars)"
+                        )
+                        return text, model_name
+                    _record_diag(f"[gemini:{mode_label}] Model '{model_name}' returned empty text")
+                except Exception as model_exc:
+                    err_str = str(model_exc)[:120]
+                    _record_diag(
+                        f"[gemini:{mode_label}] Model '{model_name}' failed: {type(model_exc).__name__}: {err_str}"
                     )
-                else:
-                    response = client.models.generate_content(model=model_name, contents=prompt)
-                text = str(getattr(response, "text", "") or "").strip()
-                if text:
-                    _record_diag(f"[gemini] Generated report with model: {model_name} ({len(text)} chars)")
-                    return text, model_name
-                _record_diag(f"[gemini] Model '{model_name}' returned empty text")
-            except Exception as model_exc:
-                _record_diag(
-                    f"[gemini] Model '{model_name}' failed: {type(model_exc).__name__}: {str(model_exc)[:120]}"
-                )
-    except Exception as exc:
-        _record_diag(f"[gemini] Client init failed ({type(exc).__name__}: {str(exc)[:120]})")
+                    if "API key not valid" in err_str or "UNAUTHENTICATED" in err_str:
+                        break
+        except Exception as exc:
+            _record_diag(
+                f"[gemini:{mode_label}] Client init failed ({type(exc).__name__}: {str(exc)[:120]})"
+            )
 
     return _generate_fallback_weekly_report(items, trade_date, historical_cases), "Rule-Based Fallback"
 
