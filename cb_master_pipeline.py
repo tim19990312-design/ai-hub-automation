@@ -631,11 +631,16 @@ def _fetch_tpex_openapi_cb_fallback(
         for p_path, p_obj in paths.items():
             summary = str((p_obj.get("get") or {}).get("summary", ""))
             low_p = p_path.lower()
-            if any(k in summary for k in ("轉換公司債", "轉(交)換公司債", "可轉債")) or any(
-                k in low_p for k in ("_cb_", "cb_", "conv_bond", "rsdrs", "rsta3104")
+            if "warrant" in low_p or "權證" in summary or "牛熊證" in summary:
+                continue
+            if any(k in summary for k in ("轉換", "轉(交)換", "可轉債", "交換債", "轉債")) or (
+                any(k in low_p for k in ("_cb", "cb_", "bond_", "/bond", "rsdrs", "rsta"))
             ):
                 cb_paths.append((p_path, summary))
-        _record_diag(f"[tpex-openapi] Discovered {len(cb_paths)} CB endpoints: {[p for p, _ in cb_paths[:8]]}")
+        _record_diag(
+            f"[tpex-openapi] Discovered {len(cb_paths)} bond/CB endpoints: "
+            f"{[(p, s[:18]) for p, s in cb_paths[:16]]}"
+        )
 
         for p_path, summary in cb_paths:
             full_url = f"https://www.tpex.org.tw/openapi{p_path}" if p_path.startswith("/v1") else f"{TPEX_OPENAPI_BASE_URL}{p_path}"
