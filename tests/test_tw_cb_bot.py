@@ -581,5 +581,121 @@ class TestGDriveSubfolderAndWatchlistArchive(unittest.TestCase):
                 os.chdir(orig_cwd)
 
 
+class TestRichReportAndFallbacks(unittest.TestCase):
+    def test_finmind_fallback_used_when_tpex_csv_empty(self) -> None:
+        info_resp = SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "data": [
+                    {
+                        "cb_id": "62746",
+                        "cb_name": "台燿六",
+                        "stock_id": "6274",
+                        "ConversionPrice": "1655.8",
+                        "DueDate": "2031-10-29",
+                    }
+                ]
+            },
+        )
+        daily_resp = SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "data": [
+                    {
+                        "date": "2026-12-24",
+                        "cb_id": "62746",
+                        "cb_name": "台燿六",
+                        "close": "93.75",
+                        "unit": "210",
+                    }
+                ]
+            },
+        )
+
+        def fake_get(url, params=None, **kwargs):
+            ds = (params or {}).get("dataset")
+            if ds == "TaiwanStockConvertibleBondInfo":
+                return info_resp
+            return daily_resp
+
+        ref_dt = datetime(2026, 12, 26, 12, 0, tzinfo=timezone(timedelta(hours=8)))
+        with (
+            patch.object(master, "_download_tpex_csv_rows", return_value=None),
+            patch.object(master.requests, "get", side_effect=fake_get),
+        ):
+            quotes, dash, found_dt = master.fetch_tpex_trading_day_csvs(ref_date=ref_dt)
+
+        self.assertEqual(found_dt, "2026-12-24")
+        self.assertIn("62746", quotes)
+        self.assertEqual(quotes["62746"].cb_price, 93.75)
+        self.assertEqual(quotes["62746"].cb_volume, 210.0)
+        self.assertIn("62746", dash)
+        self.assertEqual(dash["62746"].conv_price, 1655.8)
+
+    def test_gemini_candidates_keep_25_flash_as_fallback(self) -> None:
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(
+                list=lambda: [
+                    SimpleNamespace(name="models/gemini-2.5-flash"),
+                    SimpleNamespace(name="models/gemini-3.5-flash"),
+                    SimpleNamespace(name="models/gemma-4-31b-it"),
+                ]
+            )
+        )
+        ranked = master.select_candidate_gemini_models(fake_client)
+        self.assertEqual(ranked[0], "gemini-3.5-flash")
+        self.assertIn("gemini-2.5-flash", ranked)
+        self.assertLess(ranked.index("gemini-3.5-flash"), ranked.index("gemini-2.5-flash"))
+
+    def test_discord_embeds_include_warroom_footer_and_table_caption(self) -> None:
+        sample_md = (
+            "## 一、 本週市場資金共振與焦點 CB 總覽\n\n摘要內容。\n\n"
+            "## 四、 交易員實戰觀察與 CBAS 試算結構化總表\n\n"
+            "| 代號 | 名稱 |\n| --- | --- |\n| 62746 | 台燿六 |\n"
+        )
+        with patch.object(master, "_render_md_table_to_png_bytes", return_value=b"PNG"):
+            chunks = master._split_sections_with_tables(sample_md, max_len=3500)
+        self.assertEqual(len(chunks), 2)
+        self.assertIn("本節結構化對齊表格已繪製於下方卡片圖中", chunks[1]["description"])
+
+        posted_jsons: list[dict] = []
+
+        def fake_post(url, json=None, data=None, files=None, **kwargs):
+            if json:
+                posted_jsons.append(json)
+            elif data and "payload_json" in data:
+                import json as _json
+                posted_jsons.append(_json.loads(data["payload_json"]))
+            return SimpleNamespace(raise_for_status=lambda: None)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            t_png = Path(tmpdir) / "t.png"
+            c_png = Path(tmpdir) / "c.png"
+            t_png.write_bytes(b"PNG")
+            c_png.write_bytes(b"PNG")
+            with (
+                patch.object(master, "_render_md_table_to_png_bytes", return_value=b"PNG"),
+                patch.object(master.requests, "post", side_effect=fake_post),
+                patch.object(master.time, "sleep", return_value=None),
+            ):
+                master.send_discord_report(
+                    webhook_url="https://discord.test/webhook",
+                    report_title="台股可轉債週報",
+                    report_md=sample_md,
+                    table_png_path=t_png,
+                    chart_png_path=c_png,
+                    report_url="https://tim19990312-design.github.io/ai-hub-automation/",
+                    publisher_name="GitHub Pages",
+                )
+
+        self.assertEqual(len(posted_jsons), 3)
+        self.assertEqual(
+            posted_jsons[0]["embeds"][0]["footer"]["text"],
+            "TW-CB-Bot 量化產業戰情室 ｜ 第 1/3 節 ｜ 真實數據源: TPEx + Yahoo Finance",
+        )
+        self.assertIn("完整互動週報網址", posted_jsons[2]["content"])
+
+
 if __name__ == "__main__":
     unittest.main()
+

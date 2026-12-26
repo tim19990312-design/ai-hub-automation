@@ -28,8 +28,11 @@ import matplotlib.font_manager as fm
 import matplotlib.pyplot as plt
 import pandas as pd
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 try:
     import yfinance as yf
@@ -38,8 +41,10 @@ except ImportError:  # pragma: no cover
 
 try:
     from google import genai
+    from google.genai import types as genai_types
 except ImportError:  # pragma: no cover
     genai = None  # type: ignore[assignment]
+    genai_types = None  # type: ignore[assignment]
 
 import cb_publisher
 import knowledge_base
@@ -63,9 +68,13 @@ TPEX_CB_DAILY_RSTA3104 = (
 TPEX_CB_DAILY_RSTA0113 = (
     "https://www.tpex.org.tw/storage/bond_zone/tradeinfo/cb/{year}/{ym}/RSta0113.{ymd}-C.csv"
 )
+TPEX_CB_DAILY_PHP = (
+    "https://www.tpex.org.tw/web/bond/tradeinfo/cb/cb_daily_result_download.php?l=zh-tw&d={roc_date}&s=0,asc,0"
+)
 TPEX_CB_PUBLIC_RSDRS001 = (
     "https://www.tpex.org.tw/storage/bond_zone/tradeinfo/cb/{year}/{ym}/RSdrs001.{ymd}-C.csv"
 )
+FINMIND_API_URL = "https://api.finmindtrade.com/api/v4/data"
 HISTORICAL_CALL_DATES = ("20260615", "20251015")
 
 MOPS_AJAX_URL = "https://mopsov.twse.com.tw/mops/web/ajax_t05st01"
@@ -112,7 +121,7 @@ KNOWN_TWO_STOCKS: set[str] = {
 }
 
 GEMINI_SKIP_TOKENS = (
-    "2.0", "2.5", "embed", "image", "imagen", "veo",
+    "2.0", "embed", "image", "imagen", "veo",
     "tts", "audio", "aqa", "bison", "nano",
 )
 GEMINI_PREFERRED_MODELS = (
@@ -120,9 +129,22 @@ GEMINI_PREFERRED_MODELS = (
     "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
+    "gemini-3.0-flash",
+    "gemini-3-flash-preview",
     "gemma-4-31b-it",
     "gemma-4-26b-a4b-it",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
 )
+
+RUNTIME_DIAGNOSTICS: list[str] = []
+
+
+def _record_diag(msg: str) -> None:
+    clean = str(msg).strip()
+    print(clean)
+    if len(RUNTIME_DIAGNOSTICS) < 40:
+        RUNTIME_DIAGNOSTICS.append(clean[:240])
 
 
 @dataclass
@@ -376,16 +398,22 @@ def get_tpex_reference_date() -> datetime:
     tw_tz = timezone(timedelta(hours=8))
     try:
         resp = requests.head(
-            TPEX_BASE_HEAD_URL, headers=HTTP_HEADERS, timeout=10, allow_redirects=True
+            TPEX_BASE_HEAD_URL,
+            headers=HTTP_HEADERS,
+            timeout=10,
+            allow_redirects=True,
+            verify=False,
         )
         date_hdr = resp.headers.get("Date")
         if date_hdr:
             parsed = email.utils.parsedate_to_datetime(date_hdr)
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
-            return parsed.astimezone(tw_tz)
-    except Exception:
-        pass
+            dt_tw = parsed.astimezone(tw_tz)
+            _record_diag(f"[tpex] Server ref date: {dt_tw.strftime('%Y-%m-%d %H:%M')}")
+            return dt_tw
+    except Exception as exc:
+        _record_diag(f"[tpex] HEAD ref failed: {type(exc).__name__}")
     return get_taiwan_now()
 
 
@@ -399,19 +427,27 @@ def _clean_csv_cell(val: str) -> str:
 
 
 def _download_tpex_csv_rows(url: str, timeout: int = REQUEST_TIMEOUT_SECONDS) -> list[list[str]] | None:
+    short_name = url.split("/")[-1].split("?")[0]
     try:
-        resp = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
-        if resp.status_code != 200 or not resp.content:
-            print(f"[tpex] HTTP {resp.status_code} for {url}")
+        resp = requests.get(url, headers=HTTP_HEADERS, timeout=timeout, verify=False)
+        if resp.status_code != 200 or not resp.content or len(resp.content) < 200:
+            _record_diag(f"[tpex] HTTP {resp.status_code} ({len(resp.content or b'')}B) for {short_name}")
             return None
         text = resp.content.decode("cp950", errors="replace")
-        if "<html" in text[:300].lower():
-            print(f"[tpex] HTML response for {url}")
+        if "代號" not in text and "名稱" not in text:
+            text_utf8 = resp.content.decode("utf-8", errors="replace")
+            if "代號" in text_utf8 or "名稱" in text_utf8:
+                text = text_utf8
+        if "<html" in text[:400].lower():
+            _record_diag(f"[tpex] HTML response for {short_name}")
             return None
         rows = [[_clean_csv_cell(c) for c in row] for row in csv.reader(io.StringIO(text))]
-        return rows if len(rows) >= 3 else None
+        if len(rows) < 3:
+            _record_diag(f"[tpex] Too few rows ({len(rows)}) for {short_name}")
+            return None
+        return rows
     except Exception as exc:
-        print(f"[tpex] Request error for {url}: {exc}")
+        _record_diag(f"[tpex] Request error for {short_name}: {type(exc).__name__}: {str(exc)[:100]}")
         return None
 
 
@@ -566,16 +602,95 @@ def parse_tpex_dashboard_csv(rows: list[list[str]]) -> dict[str, TPExDashboardIn
     return dashboard
 
 
+def _fetch_finmind_cb_fallback(
+    base_dt: datetime,
+) -> tuple[dict[str, TPExDailyQuote], dict[str, TPExDashboardInfo], str]:
+    """Fallback to FinMind public CB datasets if TPEx CSV endpoints are unavailable."""
+    quotes: dict[str, TPExDailyQuote] = {}
+    dashboard: dict[str, TPExDashboardInfo] = {}
+    found_date = ""
+
+    try:
+        r_info = requests.get(
+            FINMIND_API_URL,
+            params={"dataset": "TaiwanStockConvertibleBondInfo"},
+            headers=HTTP_HEADERS,
+            timeout=15,
+            verify=False,
+        )
+        if r_info.status_code == 200:
+            payload = r_info.json()
+            for item in payload.get("data", []) or []:
+                cid = str(item.get("cb_id", "")).strip()
+                cp = parse_float(item.get("ConversionPrice") or item.get("InitialPricePerShare"))
+                if cid and cp and cp > 0:
+                    cname = str(item.get("cb_name", "") or cid).strip()
+                    due = parse_roc_or_iso_date(str(item.get("DueDate", "") or ""))
+                    sid = str(item.get("stock_id", "") or "").strip() or cid[:4]
+                    dashboard[cid] = TPExDashboardInfo(
+                        cb_id=cid,
+                        cb_name=cname,
+                        stock_id=sid,
+                        conv_price=cp,
+                        due_date=due,
+                        call_start_date="",
+                        delist_date="",
+                        outstanding_pct=None,
+                        ref_stock_price=None,
+                    )
+            if dashboard:
+                _record_diag(f"[finmind] Loaded {len(dashboard)} CB info records")
+    except Exception as exc:
+        _record_diag(f"[finmind] Info error: {type(exc).__name__}")
+
+    try:
+        start_str = (base_dt - timedelta(days=14)).strftime("%Y-%m-%d")
+        r_daily = requests.get(
+            FINMIND_API_URL,
+            params={"dataset": "TaiwanStockConvertibleBondDaily", "start_date": start_str},
+            headers=HTTP_HEADERS,
+            timeout=15,
+            verify=False,
+        )
+        if r_daily.status_code == 200:
+            rows = r_daily.json().get("data", []) or []
+            if rows:
+                latest_dt = max(str(r.get("date", "")) for r in rows if r.get("date"))
+                found_date = latest_dt
+                for r in rows:
+                    if str(r.get("date", "")) != latest_dt:
+                        continue
+                    cid = str(r.get("cb_id", "")).strip()
+                    cprice = parse_float(r.get("close"))
+                    if not cid or not cprice or cprice <= 0:
+                        continue
+                    cvol = parse_float(r.get("unit")) or 0.0
+                    quotes[cid] = TPExDailyQuote(
+                        cb_id=cid,
+                        cb_name=str(r.get("cb_name", "") or cid).strip(),
+                        cb_price=cprice,
+                        ref_price=cprice,
+                        cb_volume=cvol,
+                        trade_date=latest_dt,
+                    )
+                if quotes:
+                    _record_diag(f"[finmind] Loaded {len(quotes)} daily quotes from {latest_dt}")
+    except Exception as exc:
+        _record_diag(f"[finmind] Daily error: {type(exc).__name__}")
+
+    return quotes, dashboard, found_date
+
+
 def fetch_tpex_trading_day_csvs(
     ref_date: datetime | None = None,
 ) -> tuple[dict[str, TPExDailyQuote], dict[str, TPExDashboardInfo], str]:
-    """Search backwards up to 10 calendar days (skipping Sat/Sun) for latest TPEx CB CSVs."""
+    """Search backwards up to 14 calendar days (skipping Sat/Sun) for latest TPEx CB CSVs."""
     base_dt = ref_date or get_tpex_reference_date()
     daily_quotes: dict[str, TPExDailyQuote] = {}
     dashboard: dict[str, TPExDashboardInfo] = {}
     found_date = ""
 
-    for offset in range(0, 11):
+    for offset in range(0, 15):
         candidate = base_dt - timedelta(days=offset)
         if candidate.weekday() >= 5:
             continue
@@ -583,16 +698,22 @@ def fetch_tpex_trading_day_csvs(
         ym = candidate.strftime("%Y%m")
         ymd = candidate.strftime("%Y%m%d")
         iso_date = candidate.strftime("%Y-%m-%d")
+        roc_date = f"{candidate.year - 1911}/{candidate.strftime('%m/%d')}"
 
         if not daily_quotes:
-            for tmpl in (TPEX_CB_DAILY_RSTA3104, TPEX_CB_DAILY_RSTA0113):
-                rows = _download_tpex_csv_rows(tmpl.format(year=year, ym=ym, ymd=ymd))
+            daily_urls = (
+                TPEX_CB_DAILY_RSTA3104.format(year=year, ym=ym, ymd=ymd),
+                TPEX_CB_DAILY_RSTA0113.format(year=year, ym=ym, ymd=ymd),
+                TPEX_CB_DAILY_PHP.format(roc_date=roc_date),
+            )
+            for url in daily_urls:
+                rows = _download_tpex_csv_rows(url)
                 if rows:
                     parsed = parse_tpex_daily_quotes_csv(rows, iso_date)
                     if parsed:
                         daily_quotes = parsed
                         found_date = iso_date
-                        print(f"[tpex] Loaded {len(parsed)} daily CB quotes from {iso_date}")
+                        _record_diag(f"[tpex] Loaded {len(parsed)} daily CB quotes from {iso_date}")
                         break
 
         if not dashboard:
@@ -605,10 +726,19 @@ def fetch_tpex_trading_day_csvs(
                     dashboard = parsed_dash
                     if not found_date:
                         found_date = iso_date
-                    print(f"[tpex] Loaded {len(parsed_dash)} dashboard CB records from {iso_date}")
+                    _record_diag(f"[tpex] Loaded {len(parsed_dash)} dashboard CB records from {iso_date}")
 
         if daily_quotes and dashboard:
             break
+
+    if not daily_quotes or not dashboard:
+        fm_quotes, fm_dash, fm_date = _fetch_finmind_cb_fallback(base_dt)
+        if not daily_quotes and fm_quotes:
+            daily_quotes = fm_quotes
+            if not found_date:
+                found_date = fm_date
+        if not dashboard and fm_dash:
+            dashboard = fm_dash
 
     return daily_quotes, dashboard, found_date
 
@@ -1607,12 +1737,13 @@ def select_candidate_gemini_models(client: Any) -> list[str]:
                 continue
 
             low = name.lower()
-            if "2.5-flash" in low and not any(t in low for t in ("embed", "image", "tts", "audio", "live")):
-                fallback_25.append(name)
-
             if any(skip in low for skip in extra_skip):
                 continue
             if "gemini" not in low and "gemma" not in low:
+                continue
+
+            if "2.5-" in low:
+                fallback_25.append(name)
                 continue
 
             matched_pref = False
@@ -1629,9 +1760,8 @@ def select_candidate_gemini_models(client: Any) -> list[str]:
             else:
                 other_valid.append(name)
     except Exception as exc:
-        print(f"[gemini] models.list() failed: {exc}")
+        _record_diag(f"[gemini] models.list() failed: {type(exc).__name__}: {str(exc)[:100]}")
 
-    # Preserve GEMINI_PREFERRED_MODELS ordering for preferred_hits
     ordered_pref: list[str] = []
     for pref in GEMINI_PREFERRED_MODELS:
         for hit in preferred_hits:
@@ -1639,7 +1769,7 @@ def select_candidate_gemini_models(client: Any) -> list[str]:
                 ordered_pref.append(hit)
 
     ranked: list[str] = []
-    for candidate in ordered_pref + sorted(other_gemini3) + other_valid + fallback_25:
+    for candidate in ordered_pref + sorted(other_gemini3) + other_valid + sorted(fallback_25):
         if candidate not in ranked:
             ranked.append(candidate)
     return ranked
@@ -1754,77 +1884,104 @@ def _generate_fallback_weekly_report(
     table_md = _build_quant_markdown_table(items)
     neck_alerts = [it for it in items if abs(it.stock_vs_conv_pct) <= 5.0]
     breakouts = [it for it in items if 5.0 < it.stock_vs_conv_pct <= 20.0]
+    bond_floor = [it for it in items if it.cb_price <= 105.0 and it.stock_vs_conv_pct < -5.0]
     call_risks = [it for it in items if it.call_risk_status != "安全" or it.bad_news_hits]
 
+    wl_count = sum(1 for i in items if i.in_watchlist)
+    mkt_count = sum(1 for i in items if not i.in_watchlist)
+
     lines = [
-        f"## 一、 本週市場總覽與題材結構（資料日：{trade_date}）",
+        f"## 一、 本週市場資金共振與焦點 CB 總覽（資料日：{trade_date}）",
         "",
-        f"本週共納入 **{len(items)}** 檔台股可轉債標的（含自選清單 `{sum(1 for i in items if i.in_watchlist)}` 檔與全市場高動能/頸線焦點 `{sum(1 for i in items if not i.in_watchlist)}` 檔）。",
+        f"報告生成日期：{trade_date} ｜ 研究團隊：TW-CB-Bot 量化策略分析模組",
         "",
-        table_md,
+        f"本週共納入 **{len(items)}** 檔台股可轉債標的（含自選觀察池 `{wl_count}` 檔與全市場高動能/頸線焦點 `{mkt_count}` 檔）。",
+        f"- **🚨 頸線 ±5% 亮燈警戒群（{len(neck_alerts)} 檔）**：{'、'.join(f'{i.cb_name}({i.cb_id})' for i in neck_alerts) if neck_alerts else '本週暫無'}",
+        f"- **★ 剛突破轉換價主升群（{len(breakouts)} 檔）**：{'、'.join(f'{i.cb_name}({i.cb_id})' for i in breakouts) if breakouts else '本週暫無'}",
+        f"- **● 低位債底防禦高槓桿群（{len(bond_floor)} 檔）**：{'、'.join(f'{i.cb_name}({i.cb_id})' for i in bond_floor) if bond_floor else '本週暫無'}",
         "",
-        "## 二、 轉換價頸線突破雷達（±5% 亮燈警戒）",
+        "## 二、 轉換價頸線突破雷達（±5% 亮燈警戒）與 Price Action 解析",
         "",
     ]
     if neck_alerts or breakouts:
         lines.extend(
             [
-                "| 代號 | 名稱 | CB價 | 距轉換價 | 溢價率 | CBAS實質槓桿 | 雷達狀態 |",
-                "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+                "| 代號 | 名稱 | CB價 | 轉換價 | 母股價 | 距轉換價 | Parity | 溢價率 | CBAS實質槓桿 | 雷達狀態 |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
             ]
         )
         for it in neck_alerts + breakouts:
             lines.append(
-                f"| {it.cb_id} | {it.cb_name} | {it.cb_price:.2f} | {it.stock_vs_conv_pct:+.1f}% | "
-                f"{it.premium_rate:+.1f}% | {it.effective_leverage:.2f}x | {it.neckline_status} |"
+                f"| {it.cb_id} | {it.cb_name} | {it.cb_price:.2f} | {it.conv_price:.2f} | {it.stock_price:.2f} | "
+                f"{it.stock_vs_conv_pct:+.1f}% | {it.parity:.1f} | {it.premium_rate:+.1f}% | {it.effective_leverage:.2f}x | {it.neckline_status} |"
             )
     else:
         lines.append("- 本週池中暫無位於 ±5% 頸線或剛突破 5%~20% 之標的。")
 
-    lines.extend(["", "## 三、 CBAS 選擇權拆解與槓桿效率評估", ""])
-    top_cbas = sorted(items, key=lambda x: x.effective_leverage, reverse=True)[:6]
-    lines.extend(
-        [
-            "| 代號 | 名稱 | TCRI | 剩餘年限 | 權利金(百元) | 每張成本(元) | 實質槓桿 | 損益兩平股價 |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ]
-    )
-    for it in top_cbas:
-        lines.append(
-            f"| {it.cb_id} | {it.cb_name} | {it.tcri:.0f} | {it.years_to_maturity:.2f} | "
-            f"{it.cbas_premium:.2f} | {it.cbas_cost_per_lot:,.0f} | {it.effective_leverage:.2f}x | {it.breakeven_price:.2f} |"
-        )
+    lines.extend(["", "### Price Action 與主力操盤意圖解析"])
+    if neck_alerts:
+        names = "、".join(f"{i.cb_name}（{i.stock_vs_conv_pct:+.1f}%）" for i in neck_alerts)
+        lines.append(f"- **🚨 亮燈警戒群（{names}）**：現股緊貼轉換價 ±5% 決戰甜蜜區，Delta 加速放大，適合以 CBAS 追蹤放量突破訊號。")
+    if breakouts:
+        names = "、".join(f"{i.cb_name}（{i.stock_vs_conv_pct:+.1f}%）" for i in breakouts)
+        lines.append(f"- **★ 突破主升區（{names}）**：母股已放量站上轉換價進入實質連動區，建議沿 20MA 移動防守操作。")
+    if bond_floor:
+        names = "、".join(f"{i.cb_name}（CB {i.cb_price:.1f} / 槓桿 {i.effective_leverage:.1f}x）" for i in bond_floor[:5])
+        lines.append(f"- **● 債底防禦群（{names}）**：CB 貼近百元債底、CBAS 時間成本低且名目槓桿高，適合低風險波段埋伏。")
 
-    lines.extend(["", "## 四、 130% 強制贖回與利空風險健檢", ""])
-    if call_risks:
+    lines.extend(["", "## 三、 焦點可轉債逐檔深度週報", ""])
+    for it in items:
+        ma20_txt = f"{it.ma20:.2f}" if it.ma20 else "N/A"
+        mops_txt = "；".join(it.mops_summary[:2]) if it.mops_summary else "近一年無特定 CB/資本支出重訊"
+        news_txt = "；".join(n["title"][:65] for n in it.news_items[:3]) if it.news_items else "近 7 日無重大新聞"
+        bad_txt = "、".join(it.bad_news_hits) if it.bad_news_hits else "無"
         lines.extend(
             [
-                "| 代號 | 名稱 | 強贖門檻 | 近30日達標天數 | 強贖狀態 | 新聞利空掃描 |",
-                "| --- | --- | ---: | ---: | --- | --- |",
+                f"### 【{it.cb_id} {it.cb_name}｜母股 {it.stock_id} {it.stock_name}】",
+                f"**市場關鍵數據**：CB收盤價 `${it.cb_price:.2f}`｜轉換價 `${it.conv_price:.2f}`｜母股現價 `${it.stock_price:.2f}`（20MA `{ma20_txt}`）｜Parity `{it.parity:.2f}`｜轉換溢價率 `{it.premium_rate:+.2f}%`｜TCRI `{it.tcri:.0f}`｜到期日 `{it.due_date or 'N/A'}`（剩餘 `{it.years_to_maturity:.2f}` 年）",
+                f"- **📈 當週重訊與新聞動態**：MOPS 重訊「{mops_txt}」；近期新聞「{news_txt}」（利空掃描：`{bad_txt}`）。",
+                f"- **🚀 CBAS 權利金與 130% 強贖風控**：每張權利金約 `${it.cbas_cost_per_lot:,.0f}` 元（實質槓桿 `{it.effective_leverage:.2f}x`、名目 `{it.nominal_leverage:.2f}x`、兩平股價 `${it.breakeven_price:.2f}`）；130% 強贖門檻 `${it.call_threshold:.2f}`（近 30 日達標 `{it.days_above_130}` 天 ➔ **{it.call_risk_status}**），雷達判讀：**{it.neckline_status}**。",
+                "",
             ]
         )
-        for it in call_risks:
-            bad = "、".join(it.bad_news_hits) if it.bad_news_hits else "無"
-            lines.append(
-                f"| {it.cb_id} | {it.cb_name} | {it.call_threshold:.2f} | {it.days_above_130} | {it.call_risk_status} | {bad} |"
-            )
-    else:
-        lines.append("- 本週追蹤標的皆尚未觸及 130% 強贖警戒或掃出重大利空關鍵字。")
-    if historical_cases:
-        lines.append("")
-        lines.append(f"- 歷史下櫃/強贖參考案例：{'；'.join(historical_cases[:3])}")
 
-    lines.extend(["", "## 五、 近期重訊、新聞與操作觀察重點", ""])
-    for it in items[:8]:
-        mops_txt = it.mops_summary[0][:90] if it.mops_summary else "近一年無特定 CB/資本支出重訊"
-        news_txt = it.news_items[0]["title"][:70] if it.news_items else "近 7 日無重大新聞"
-        lines.append(
-            f"- **{it.cb_id} {it.cb_name}**（{it.neckline_status}｜動能 `{it.momentum_score:.1f}`）：重訊「{mops_txt}」；新聞「{news_txt}」"
+    if historical_cases:
+        lines.extend(
+            [
+                "### 【歷史強贖與極端對比個案解析】",
+                f"- 歷史下櫃/強贖參考案例：{'；'.join(historical_cases[:4])}",
+                "",
+            ]
         )
+
+    lines.extend(["## 四、 交易員實戰觀察與 CBAS 試算結構化總表", "", table_md, ""])
+
+    lines.extend(["## 五、 下週實戰交易紀律與關鍵盯盤價位", ""])
+    if neck_alerts:
+        lines.append("### 下週焦點盯盤頸線價位（決戰突破區）")
+        for it in neck_alerts:
+            lines.append(
+                f"- **{it.cb_name}（{it.cb_id}）**：關鍵頸線 `${it.conv_price:.2f}`（現股 `${it.stock_price:.2f}`，距頸線 `{it.stock_vs_conv_pct:+.1f}%`），放量站穩即觸發 Delta 加速。"
+            )
+    if call_risks:
+        lines.append("### 強贖與利空警戒盯盤")
+        for it in call_risks[:6]:
+            bad = "、".join(it.bad_news_hits) if it.bad_news_hits else "無利空字眼"
+            lines.append(
+                f"- **{it.cb_name}（{it.cb_id}）**：強贖門檻 `${it.call_threshold:.2f}`（近30日達標 `{it.days_above_130}` 天｜{it.call_risk_status}｜新聞：{bad}）。"
+            )
+    lines.extend(
+        [
+            "### CBAS 停利停損與風控紀律",
+            "- **突破部位停損原則**：買進 ±5% 亮燈突破部位之 CBAS，若母股跌破 20MA 或反轉回落轉換價 3% 以下，嚴格執行停損。",
+            "- **價內主升段停利原則**：近 30 個交易日達 130% 強贖門檻達 15 天以上者，須防範公司公告提前強贖導致溢價歸零。",
+            "- **債底防禦埋伏原則**：百元附近低溢價高槓桿標的，以低時間成本等待族群輪動點火。",
+        ]
+    )
 
     lines.extend(_format_warrant_radar_section(items))
     lines.append("")
-    lines.append("> 註：本報告為量化數據與公開資訊彙整（目前未呼叫 Gemini AI 或作為備援產出），不構成投資建議。")
+    lines.append("> 註：本報告由規則量化引擎產出（Gemini AI 未啟用或暫時無回應），數據皆來自真實市場來源，不構成投資建議。")
     return "\n".join(lines)
 
 
@@ -1833,9 +1990,10 @@ def generate_gemini_weekly_report(
     trade_date: str,
     historical_cases: list[str],
 ) -> tuple[str, str]:
-    """Call Gemini (dynamic model selection + RAG injection) for 6-chapter CB & warrant weekly report."""
+    """Call Gemini (dynamic model selection + RAG injection) for institutional-grade 6-chapter CB & warrant weekly report."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key or genai is None:
+        _record_diag(f"[gemini] Skipped: api_key_present={bool(api_key)}, genai_installed={genai is not None}")
         return _generate_fallback_weekly_report(items, trade_date, historical_cases), "Rule-Based Fallback"
 
     query_terms = " ".join(
@@ -1853,7 +2011,11 @@ def generate_gemini_weekly_report(
                 "cb_id": it.cb_id,
                 "cb_name": it.cb_name,
                 "stock_id": it.stock_id,
+                "stock_name": it.stock_name,
                 "in_watchlist": it.in_watchlist,
+                "tcri": round(it.tcri, 1),
+                "due_date": it.due_date,
+                "years_to_maturity": round(it.years_to_maturity, 2),
                 "cb_price": round(it.cb_price, 2),
                 "cb_volume": round(it.cb_volume, 0),
                 "conv_price": round(it.conv_price, 2),
@@ -1866,8 +2028,10 @@ def generate_gemini_weekly_report(
                 "neckline_status": it.neckline_status,
                 "cbas_premium": round(it.cbas_premium, 2),
                 "cbas_cost_ntd": round(it.cbas_cost_per_lot, 0),
+                "nominal_leverage": round(it.nominal_leverage, 2),
                 "effective_leverage": round(it.effective_leverage, 2),
                 "breakeven_price": round(it.breakeven_price, 2),
+                "call_threshold": round(it.call_threshold, 2),
                 "days_above_130": it.days_above_130,
                 "call_risk_status": it.call_risk_status,
                 "outstanding_pct": it.outstanding_pct,
@@ -1899,18 +2063,35 @@ def generate_gemini_weekly_report(
             }
         )
 
-    prompt = f"""你是一位資深台股可轉債（CB）、可轉債選擇權（CBAS）與認購權證量化研究員，請根據以下真實市場數據（資料日：{trade_date}）、歷史強贖對照案例與專家知識庫，撰寫一份結構清晰、繁體中文、適合手機閱讀的「台股可轉債週報」。
+    prompt = f"""你是一位資深台股可轉債（CB）、可轉債選擇權（CBAS）量化策略分析師、產業研究總監與實戰交易員。請根據以下真實市場數據（資料日：{trade_date}）、歷史強贖對照案例與專家知識庫，撰寫一份機構級深度的《台股焦點可轉債與 CBAS 實戰策略與產業深度週報》（繁體中文）。
 
-### 嚴格規範
-1. **必須使用標準 Markdown 表格**（不可用樹狀文字或 ASCII 框線），並嚴格分成以下 6 大章節：
-   - `## 一、 本週市場總覽與題材結構`
-   - `## 二、 轉換價頸線突破雷達（±5% 亮燈警戒）`
-   - `## 三、 CBAS 選擇權拆解與槓桿效率評估`
-   - `## 四、 130% 強制贖回與利空風險健檢`
-   - `## 五、 自選焦點深度點評與下週觀察策略`
-   - `## 六、 母股破前高・CB未過高（1-3天高流動性權證短線雷達）`（凡觸發 `⚡母股破前高・CB未過(建議權證)` 者，請明確說明母股已先突破前高、CB 尚未突破前高因此具短線補漲動能，並只列出 JSON 中 `recommended_warrants` 提供的真實高流動性權證，嚴禁自行編造權證代號）
-2. 嚴禁編造任何未出現在數據中的價格、日期或權證代號。
-3. 在分析頸線突破、前高權證補漲機會與強贖條款時，請自然融入專家知識庫的核心實戰心法。
+### 嚴格架構與寫作規範
+請在開頭簡短列出「報告生成日期：{trade_date}｜研究團隊：量化策略分析師 / 產業研究總監 / CBAS 實戰交易團隊」，並嚴格分成以下 **6 大章節**（標題須完全一致且使用 `## `，表格須使用標準 Markdown 表格，嚴禁樹狀字元或 ASCII 框線）：
+
+1. `## 一、 本週市場資金共振與焦點 CB 總覽`
+   - 依產業主線歸納資金流向與主題共振（例如 AI 伺服器、高速網通/低軌衛星、散熱與高階 CCL、半導體通路/控制 IC、利基成長突破股等），逐一串連自選觀察池與全市場活躍焦點標的之表現與輪動邏輯。
+2. `## 二、 轉換價頸線突破雷達（±5% 亮燈警戒）與 Price Action 解析`
+   - 先用標準 Markdown 表格整理轉換價頸線位階分組雷達表（欄位：`代號 | 名稱 | CB價 | 轉換價 | 母股現價 | 距轉換價(%) | Parity | 溢價率(%) | CBAS實質槓桿 | 雷達狀態`）。
+   - 接續撰寫 `### Price Action 與主力操盤意圖解析`，依實際標的明確拆解：**🚨 亮燈警戒群（±5%）**、**★ 突破主升區**、**● 債底防禦群** 的主力操盤與 Delta/Gamma 轉換機制。
+3. `## 三、 焦點可轉債逐檔深度週報`
+   - 針對 JSON 中**每一檔重要標的**（自選與全市場焦點皆需覆蓋，同母股可轉債如雙軌結構可並列或逐檔拆解），嚴格使用以下格式深入剖析：
+     - `### 【代號 名稱｜核心產業與應用標籤】`
+     - `市場關鍵數據：CB收盤價 $X｜轉換價 $Y｜母股現價 $Z｜理論價值 Parity P｜轉換溢價率 R%｜TCRI 評等 T｜到期日 D（剩餘 N 年）`
+     - `🏭 產業定位與供應鏈競爭力分析`：深度說明公司在供應鏈中的技術壁壘、關鍵客戶或產能布局。
+     - `📈 產業趨勢與當週消息面深度解讀`：結合 MOPS 重訊與近 7 日新聞標題，解讀業績催化劑、20MA 位階與籌碼動能。
+     - `🚀 CBAS 權利金槓桿試算與 130% 強贖風控建議`：明確寫出每張權利金成本（元）、實質與名目槓桿、損益兩平股價、130% 強贖門檻與近 30 日達標天數，並給出具體進場、加碼、停損/停利價位。
+   - 最後附上 `### 【歷史強贖與極端對比個案解析】`，引用下方「歷史強贖／下櫃參考案例」說明主升段翻倍與強贖收斂邏輯。
+4. `## 四、 交易員實戰觀察與 CBAS 試算結構化總表`
+   - 務必提供一張涵蓋**全數入選標的**之完整標準 Markdown 量化總表（欄位：`自選 | 代號 | 名稱 | CB價 | 轉換價 | 母股價 | 距轉換價 | Parity | 溢價率 | CBAS權利金 | 實質槓桿 | 兩平股價 | 強贖風險 | 量(張) | 動能分 | 頸線雷達 | 前高/權證訊號`）。
+5. `## 五、 下週實戰交易紀律與關鍵盯盤價位`
+   - `### 下週焦點盯盤頸線價位（決戰突破區）`：點名距轉換價 ±5% 或蓄勢突破之關鍵價位與加碼觸發點。
+   - `### CBAS 停利停損與風控紀律`：明確分列「突破部位停損原則」、「價內主升段停利原則（130% 強贖前停利）」、「債底防禦埋伏原則」。
+6. `## 六、 母股破前高・CB未過高（1-3天高流動性權證短線雷達）`
+   - 檢查 JSON 中 `warrant_opportunity_signal`：凡觸發 `⚡母股破前高・CB未過(建議權證)` 或 `👀母股逼近前高(CB未過)` 者，列出表格式對照並說明短線 1–3 天權證補漲操作策略，**只允許引用 JSON 中 `recommended_warrants` 提供的真實權證代號與數據**；若本週無標的觸發，也必須保留本章節並明確說明原因。
+
+### 鐵律
+- 嚴禁編造任何未出現在 JSON 或歷史案例中的價格、日期、營收數字或權證代號。
+- 請自然融入專家知識庫中的實戰心法。
 
 ### 專家知識庫（RAG 注入）
 {expert_ctx}
@@ -1928,19 +2109,32 @@ def generate_gemini_weekly_report(
         client = genai.Client(api_key=api_key)
         candidates = select_candidate_gemini_models(client)
         if not candidates:
-            candidates = ["gemini-3.5-flash", "gemini-2.5-flash"]
-        print(f"[gemini] Candidate models: {candidates[:6]}")
-        for model_name in candidates[:4]:
+            candidates = ["gemini-3-flash-preview", "gemini-3.0-flash", "gemini-2.5-flash"]
+        _record_diag(f"[gemini] Candidate models: {candidates[:8]}")
+        gen_cfg = (
+            genai_types.GenerateContentConfig(temperature=0.25)
+            if genai_types is not None and hasattr(genai_types, "GenerateContentConfig")
+            else None
+        )
+        for model_name in candidates[:8]:
             try:
-                response = client.models.generate_content(model=model_name, contents=prompt)
+                if gen_cfg is not None:
+                    response = client.models.generate_content(
+                        model=model_name, contents=prompt, config=gen_cfg
+                    )
+                else:
+                    response = client.models.generate_content(model=model_name, contents=prompt)
                 text = str(getattr(response, "text", "") or "").strip()
                 if text:
-                    print(f"[gemini] Generated report with model: {model_name}")
+                    _record_diag(f"[gemini] Generated report with model: {model_name} ({len(text)} chars)")
                     return text, model_name
+                _record_diag(f"[gemini] Model '{model_name}' returned empty text")
             except Exception as model_exc:
-                print(f"[gemini] Model '{model_name}' failed: {model_exc}")
+                _record_diag(
+                    f"[gemini] Model '{model_name}' failed: {type(model_exc).__name__}: {str(model_exc)[:120]}"
+                )
     except Exception as exc:
-        print(f"[gemini] Client init failed ({exc}); using rule-based fallback.")
+        _record_diag(f"[gemini] Client init failed ({type(exc).__name__}: {str(exc)[:120]})")
 
     return _generate_fallback_weekly_report(items, trade_date, historical_cases), "Rule-Based Fallback"
 
@@ -2286,7 +2480,7 @@ def render_interactive_html(
             f"</tr>"
         )
 
-    gdrive_diag_html = ""
+    diag_blocks: list[str] = []
     if gdrive_logs:
         diag_items = []
         for entry in gdrive_logs:
@@ -2298,12 +2492,21 @@ def render_interactive_html(
             diag_items.append(
                 f"<li><code>{html.escape(str(entry.get('subfolder', '')))}/{html.escape(str(entry.get('filename', '')))}</code> → {html.escape(status_txt)}</li>"
             )
-        gdrive_diag_html = (
+        diag_blocks.append(
             '<div class="card"><details><summary style="cursor:pointer;color:#9ca3af;font-size:0.85rem;">'
             'Google Drive 備份歸檔紀錄</summary>'
             f'<ul style="font-size:0.82rem;color:#cbd5e1;margin-top:8px;">{"".join(diag_items)}</ul>'
             "</details></div>"
         )
+    if RUNTIME_DIAGNOSTICS:
+        rt_items = "".join(f"<li><code>{html.escape(line)}</code></li>" for line in RUNTIME_DIAGNOSTICS)
+        diag_blocks.append(
+            '<div class="card"><details><summary style="cursor:pointer;color:#9ca3af;font-size:0.85rem;">'
+            '系統抓取與模型診斷日誌</summary>'
+            f'<ul style="font-size:0.82rem;color:#cbd5e1;margin-top:8px;">{rt_items}</ul>'
+            "</details></div>"
+        )
+    gdrive_diag_html = "\n  ".join(diag_blocks)
 
     full_html = f"""<!DOCTYPE html>
 <html lang="zh-Hant">
@@ -2327,7 +2530,8 @@ def render_interactive_html(
   .table-wrap {{ overflow-x:auto; }}
   table {{ width:100%; border-collapse:collapse; font-size:0.82rem; white-space:nowrap; }}
   th, td {{ border:1px solid #1f2937; padding:7px 8px; text-align:right; }}
-  th {{ background:#1e293b; color:#38bdf8; position:sticky; top:0; text-align:center; }}
+  th {{ background:#1e293b; color:#38bdf8; position:sticky; top:0; text-align:center; cursor:pointer; user-select:none; }}
+  th:hover {{ background:#334155; }}
   td:nth-child(1), td:nth-child(2), td:nth-child(3), td:nth-child(13), td:nth-child(16), td:nth-child(17) {{ text-align:center; }}
   tr.row-warrant {{ background: rgba(56, 189, 248, 0.14); color:#7dd3fc; }}
   tr.row-neck {{ background: rgba(250, 204, 21, 0.12); color:#fde047; }}
@@ -2397,6 +2601,25 @@ function filterRows(tag, btn) {{
   applyFilters();
 }}
 function filterSearch() {{ applyFilters(); }}
+document.querySelectorAll('#cbTable thead th').forEach((th, idx) => {{
+  let asc = false;
+  th.addEventListener('click', () => {{
+    asc = !asc;
+    const tbody = document.querySelector('#cbTable tbody');
+    const rows = Array.from(tbody.querySelectorAll('tr'));
+    rows.sort((a, b) => {{
+      const ta = (a.children[idx]?.innerText || '').trim();
+      const tb = (b.children[idx]?.innerText || '').trim();
+      const na = parseFloat(ta.replace(/[,%+x]/g, ''));
+      const nb = parseFloat(tb.replace(/[,%+x]/g, ''));
+      if (!Number.isNaN(na) && !Number.isNaN(nb)) {{
+        return asc ? na - nb : nb - na;
+      }}
+      return asc ? ta.localeCompare(tb, 'zh-Hant') : tb.localeCompare(ta, 'zh-Hant');
+    }});
+    rows.forEach(r => tbody.appendChild(r));
+  }});
+}});
 </script>
 </body>
 </html>
@@ -2577,8 +2800,14 @@ def _split_sections_with_tables(md_text: str, max_len: int = 3500) -> list[dict[
                 if in_tbl:
                     in_tbl = False
                     tbl_captured = True
-                    non_table_lines.append("*(以下數據表已轉為高解析表格圖片附於本卡片)*")
+                    non_table_lines.append(
+                        "📊 （本節結構化對齊表格已繪製於下方卡片圖中，點擊表格可放大檢視）"
+                    )
                 non_table_lines.append(ln)
+        if in_tbl and table_lines:
+            non_table_lines.append(
+                "📊 （本節結構化對齊表格已繪製於下方卡片圖中，點擊表格可放大檢視）"
+            )
 
         table_png = _render_md_table_to_png_bytes(table_lines) if table_lines else None
         text_body = "\n".join(non_table_lines).strip() or "（請見下方內嵌圖表）"
@@ -2641,11 +2870,18 @@ def send_discord_report(
         return
 
     chunks = _split_sections_with_tables(report_md, max_len=3500)
+    total_sections = len(chunks) + 1
     for idx, chunk in enumerate(chunks):
         embed: dict[str, Any] = {
             "title": chunk["title"][:256],
             "description": chunk["description"][:4000],
             "color": _embed_color_for_text(chunk["title"], chunk["description"]),
+            "footer": {
+                "text": (
+                    f"TW-CB-Bot 量化產業戰情室 ｜ 第 {idx + 1}/{total_sections} 節 ｜ "
+                    "真實數據源: TPEx + Yahoo Finance"
+                )
+            },
         }
         if idx == 0:
             embed["author"] = {"name": report_title[:256]}
@@ -2671,11 +2907,16 @@ def send_discord_report(
         time.sleep(0.4)
 
     # Final summary message: 2 PNG charts + interactive HTML report URL (NO .html attachment)
-    summary_lines = [f"📊 **{report_title} — 總結圖表與手機互動報告**"]
+    summary_lines = [
+        f"TW-CB-Bot 量化產業戰情室 ｜ 第 {total_sections}/{total_sections} 節 ｜ 真實數據源: TPEx + Yahoo Finance",
+        f"📊 **{report_title}**",
+    ]
     if report_url:
-        summary_lines.append(f"🔗 互動報告網址（{publisher_name}）：{report_url}")
+        summary_lines.append("🌐 完整互動週報網址（手機直接點開，支援 17 項指標排序與逐檔產業研究）：")
+        summary_lines.append(f"👉 {report_url} ({publisher_name})")
     else:
         summary_lines.append("ℹ️ 本次互動 HTML 已保留於 GitHub Actions Artifact。")
+    summary_lines.append("🔹 圖 1：CB/CBAS 結構化總表 ｜ 🔹 圖 2：CB 價 vs Parity 散佈圖 + 頸線雷達")
 
     files_payload: list[tuple[str, tuple[str, bytes, str]]] = []
     for key_idx, p in enumerate((Path(table_png_path), Path(chart_png_path))):
@@ -2708,6 +2949,7 @@ def run_weekly_pipeline(
     if mode not in valid_modes:
         raise ValueError(f"Unsupported mode '{mode}'. Valid modes: {valid_modes}")
 
+    RUNTIME_DIAGNOSTICS.clear()
     executed_at = get_taiwan_now()
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -226,8 +226,8 @@ def generate_gemini_single_report(
         client = genai.Client(api_key=api_key)
         candidates = master.select_candidate_gemini_models(client)
         if not candidates:
-            candidates = ["gemini-3.5-flash", "gemini-2.5-flash"]
-        for model_name in candidates[:4]:
+            candidates = ["gemini-3-flash-preview", "gemini-3.0-flash", "gemini-2.5-flash"]
+        for model_name in candidates[:8]:
             try:
                 resp = client.models.generate_content(model=model_name, contents=prompt)
                 text = str(getattr(resp, "text", "") or "").strip()
