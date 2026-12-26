@@ -274,7 +274,7 @@ def publish_html_with_fallback(
     target_paths: list[str],
     commit_message: str = "chore: publish CB HTML report",
 ) -> tuple[str | None, str]:
-    """Publish HTML report to GitHub Pages first, falling back to public paste/file hosts.
+    """Publish HTML report to GitHub Pages first, falling back only to HTML-rendering file hosts.
 
     Returns (public_url_or_None, publisher_name).
     """
@@ -289,8 +289,6 @@ def publish_html_with_fallback(
     for name, uploader in (
         ("Catbox", lambda: _upload_catbox(local_filename, html_content)),
         ("Litterbox", lambda: _upload_litterbox(local_filename, html_content)),
-        ("Bytebin", lambda: _upload_bytebin(html_content)),
-        ("dpaste", lambda: _upload_dpaste(html_content)),
     ):
         url = uploader()
         if url:
