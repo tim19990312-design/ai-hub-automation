@@ -1,0 +1,53 @@
+name: Taiwan CB Weekly Report & Watchlist Status
+
+on:
+  schedule:
+    # UTC 00:30 Monday equals Taiwan Time (UTC+8) 08:30 AM every Monday
+    - cron: "30 0 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "執行模式（all：週報+收藏評價 / weekly_only：僅CB週報 / watchlist_only：僅收藏清單評價）"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - weekly_only
+          - watchlist_only
+
+jobs:
+  run-cb-weekly-pipeline:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run CB weekly report and watchlist pipeline
+        env:
+          GDRIVE_WEBHOOK_URL: ${{ secrets.GDRIVE_WEBHOOK_URL }}
+          CB_PIPELINE_MODE: ${{ inputs.mode || 'all' }}
+        run: python cb_weekly_pipeline.py --mode "$CB_PIPELINE_MODE"
+
+      - name: Upload generated CB Markdown reports as workflow artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cb-weekly-reports
+          path: |
+            cb_weekly_report.md
+            cb_watchlist_status.md
+            cb_error_log.md
+          if-no-files-found: ignore
