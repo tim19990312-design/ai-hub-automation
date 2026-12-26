@@ -613,6 +613,8 @@ class TestRichReportAndFallbacks(unittest.TestCase):
         )
 
         def fake_get(url, params=None, **kwargs):
+            if "swagger.json" in url:
+                return SimpleNamespace(status_code=404, text="")
             ds = (params or {}).get("dataset")
             if ds == "TaiwanStockConvertibleBondInfo":
                 return info_resp
@@ -631,6 +633,60 @@ class TestRichReportAndFallbacks(unittest.TestCase):
         self.assertEqual(quotes["62746"].cb_volume, 210.0)
         self.assertIn("62746", dash)
         self.assertEqual(dash["62746"].conv_price, 1655.8)
+
+    def test_tpex_openapi_cb_fallback_discovers_and_parses(self) -> None:
+        swagger_resp = SimpleNamespace(
+            status_code=200,
+            text="{",
+            json=lambda: {
+                "paths": {
+                    "/tpex_cb_daily": {"get": {"summary": "轉換公司債每日收盤行情"}},
+                    "/tpex_cb_info": {"get": {"summary": "轉換公司債基本資料"}},
+                }
+            },
+        )
+        daily_resp = SimpleNamespace(
+            status_code=200,
+            json=lambda: [
+                {
+                    "Date": "1151225",
+                    "BondCode": "49067",
+                    "BondName": "正文七",
+                    "Close": "106.00",
+                    "TradeVolume": "320",
+                }
+            ],
+        )
+        info_resp = SimpleNamespace(
+            status_code=200,
+            json=lambda: [
+                {
+                    "BondCode": "49067",
+                    "BondName": "正文七",
+                    "UnderlyingStockCode": "4906",
+                    "ConversionPrice": "38.00",
+                    "MaturityDate": "1181119",
+                }
+            ],
+        )
+
+        def fake_get(url, **kwargs):
+            if "swagger.json" in url:
+                return swagger_resp
+            if "tpex_cb_daily" in url:
+                return daily_resp
+            return info_resp
+
+        ref_dt = datetime(2026, 12, 26, 12, 0, tzinfo=timezone(timedelta(hours=8)))
+        with patch.object(master.requests, "get", side_effect=fake_get):
+            quotes, dash, found_dt = master._fetch_tpex_openapi_cb_fallback(ref_dt)
+
+        self.assertEqual(found_dt, "2026-12-25")
+        self.assertIn("49067", quotes)
+        self.assertEqual(quotes["49067"].cb_price, 106.0)
+        self.assertEqual(quotes["49067"].cb_volume, 320.0)
+        self.assertIn("49067", dash)
+        self.assertEqual(dash["49067"].conv_price, 38.0)
 
     def test_gemini_candidates_keep_25_flash_as_fallback(self) -> None:
         fake_client = SimpleNamespace(
