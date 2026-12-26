@@ -1,0 +1,76 @@
+name: TW-CB-Bot Add Expert Knowledge Note
+
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: "專家筆記標題"
+        required: true
+        type: string
+      tags:
+        description: "關鍵字標籤（逗號分隔，例：轉換價頸線, CBAS, AI散熱）"
+        required: false
+        default: "可轉債"
+        type: string
+      content:
+        description: "貼文／筆記內容"
+        required: true
+        type: string
+      filename:
+        description: "選填自訂檔名（不含副檔名，預設使用日期與標題）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  add-knowledge-note:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Write note file into expert_posts/
+        env:
+          NOTE_TITLE: ${{ inputs.title }}
+          NOTE_TAGS: ${{ inputs.tags }}
+          NOTE_CONTENT: ${{ inputs.content }}
+          NOTE_FILENAME: ${{ inputs.filename }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+
+          tz = timezone(timedelta(hours=8))
+          now = datetime.now(tz)
+          title = os.environ["NOTE_TITLE"].strip()
+          tags = os.environ.get("NOTE_TAGS", "").strip()
+          content = os.environ["NOTE_CONTENT"].strip()
+          custom = os.environ.get("NOTE_FILENAME", "").strip()
+
+          slug = custom or f"{now.strftime('%Y%m%d_%H%M%S')}_{re.sub(r'[^0-9A-Za-z_\\u4e00-\\u9fff-]+', '_', title)[:32]}"
+          slug = slug.strip("_") or now.strftime("%Y%m%d_%H%M%S")
+          out_dir = Path("expert_posts")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          out_path = out_dir / f"{slug}.md"
+
+          lines = [f"# {title}"]
+          if tags:
+              lines.append(f"標籤：{tags}")
+          lines.append("")
+          lines.append(content)
+          lines.append("")
+          out_path.write_text("\n".join(lines), encoding="utf-8")
+          print(f"Created {out_path}")
+          PY
+
+      - name: Commit and push note to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add expert_posts/
+          git diff --cached --quiet || (git commit -m "chore(kb): add expert CB knowledge note" && git push)

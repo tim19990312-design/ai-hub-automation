@@ -1,0 +1,1904 @@
+from __future__ import annotations
+
+import base64
+import csv
+import email.utils
+import html
+import io
+import json
+import math
+import os
+import re
+import sqlite3
+import sys
+import time
+import traceback
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.font_manager as fm
+import matplotlib.pyplot as plt
+import pandas as pd
+import requests
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+
+try:
+    import yfinance as yf
+except ImportError:  # pragma: no cover
+    yf = None  # type: ignore[assignment]
+
+try:
+    from google import genai
+except ImportError:  # pragma: no cover
+    genai = None  # type: ignore[assignment]
+
+import cb_publisher
+import knowledge_base
+
+load_dotenv()
+
+REQUEST_TIMEOUT_SECONDS = 20
+HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
+
+TPEX_BASE_HEAD_URL = "https://www.tpex.org.tw/zh-tw/"
+TPEX_CB_DAILY_RSTA3104 = (
+    "https://www.tpex.org.tw/storage/bond_zone/tradeinfo/cb/{year}/{ym}/RSTA3104.{ymd}-C.csv"
+)
+TPEX_CB_DAILY_RSTA0113 = (
+    "https://www.tpex.org.tw/storage/bond_zone/tradeinfo/cb/{year}/{ym}/RSta0113.{ymd}-C.csv"
+)
+TPEX_CB_PUBLIC_RSDRS001 = (
+    "https://www.tpex.org.tw/storage/bond_zone/tradeinfo/cb/{year}/{ym}/RSdrs001.{ymd}-C.csv"
+)
+HISTORICAL_CALL_DATES = ("20260615", "20251015")
+
+MOPS_AJAX_URL = "https://mopsov.twse.com.tw/mops/web/ajax_t05st01"
+MOPS_KEYWORDS = (
+    "轉換公司債",
+    "募得價款",
+    "資金運用",
+    "擴充",
+    "資本支出",
+    "財報",
+    "董事會",
+    "贖回",
+    "申報轉讓",
+)
+
+GOOGLE_NEWS_RSS_URL = "https://news.google.com/rss/search"
+BAD_NEWS_KEYWORDS = (
+    "砍單",
+    "遞延",
+    "匯損",
+    "毛利率下滑",
+    "下修",
+    "申報轉讓",
+    "衰退",
+    "虧損",
+    "跌停",
+    "處置",
+    "注意股",
+    "調降",
+    "違約",
+    "減資",
+)
+
+STORY_CACHE_DB = "cb_story_cache.db"
+STORY_CACHE_TTL_SECONDS = 86400
+
+DEFAULT_WATCHLIST_PATH = "my_watchlist.csv"
+
+# OTC (上櫃) stocks checked with .TWO first
+KNOWN_TWO_STOCKS: set[str] = {
+    "3131", "3163", "3260", "3264", "3324", "3363", "3529", "3680",
+    "4966", "4979", "5274", "5347", "5483", "6121", "6147", "6187",
+    "6223", "6274", "6488", "6510", "6679", "6805", "8069", "8299",
+}
+
+GEMINI_SKIP_TOKENS = (
+    "2.0", "2.5", "embed", "image", "imagen", "veo",
+    "tts", "audio", "aqa", "bison", "nano",
+)
+GEMINI_PREFERRED_MODELS = (
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
+)
+
+
+@dataclass
+class WatchlistEntry:
+    cb_id: str
+    cb_name: str
+    conv_price: float | None
+    due_date: str
+    tcri: float
+
+
+@dataclass
+class TPExDailyQuote:
+    cb_id: str
+    cb_name: str
+    cb_price: float
+    ref_price: float | None
+    cb_volume: float
+    trade_date: str
+
+
+@dataclass
+class TPExDashboardInfo:
+    cb_id: str
+    cb_name: str
+    stock_id: str
+    conv_price: float
+    due_date: str
+    call_start_date: str
+    delist_date: str
+    outstanding_pct: float | None
+    ref_stock_price: float | None
+
+
+@dataclass
+class CBAnalytics:
+    cb_id: str
+    cb_name: str
+    stock_id: str
+    stock_name: str
+    in_watchlist: bool
+    tcri: float
+    trade_date: str
+    cb_price: float
+    cb_volume: float
+    conv_price: float
+    due_date: str
+    years_to_maturity: float
+    call_start_date: str
+    delist_date: str
+    outstanding_pct: float | None
+    stock_price: float
+    ma20: float | None
+    vol_ratio: float
+    stock_source: str
+    parity: float
+    premium_rate: float
+    stock_vs_conv_pct: float
+    neckline_status: str
+    annual_opt_rate: float
+    cbas_time_cost: float
+    cbas_premium: float
+    cbas_cost_per_lot: float
+    nominal_leverage: float
+    effective_leverage: float
+    breakeven_price: float
+    call_threshold: float
+    days_above_130: int
+    call_risk_status: str
+    momentum_score: float
+    mops_summary: list[str] = field(default_factory=list)
+    news_items: list[dict[str, str]] = field(default_factory=list)
+    bad_news_hits: list[str] = field(default_factory=list)
+
+
+def get_taiwan_now() -> datetime:
+    try:
+        tz = ZoneInfo("Asia/Taipei")
+    except ZoneInfoNotFoundError:
+        tz = timezone(timedelta(hours=8), name="Asia/Taipei")
+    return datetime.now(tz)
+
+
+def configure_matplotlib_chinese_font() -> str:
+    """Configure Matplotlib with CJK fonts (Ubuntu Noto CJK first, Windows fallback)."""
+    preferred_fonts = [
+        "Noto Sans CJK TC",
+        "Noto Sans TC",
+        "WenQuanYi Zen Hei",
+        "Microsoft JhengHei",
+        "PingFang TC",
+        "SimHei",
+        "DejaVu Sans",
+    ]
+
+    # Ensure system CJK fonts on Linux are registered in fontManager
+    for font_dir in ("/usr/share/fonts/opentype/noto", "/usr/share/fonts/truetype/noto", "/usr/share/fonts"):
+        dir_path = Path(font_dir)
+        if dir_path.exists():
+            for ext in ("*.ttc", "*.ttf", "*.otf"):
+                for fp in dir_path.rglob(ext):
+                    if any(k in fp.name.lower() for k in ("noto", "cjk", "wqy", "zenhei")):
+                        try:
+                            fm.fontManager.addfont(str(fp))
+                        except Exception:
+                            pass
+
+    installed = {f.name for f in fm.fontManager.ttflist}
+    chosen_list: list[str] = []
+    for name in preferred_fonts:
+        if name in installed:
+            chosen_list.append(name)
+        else:
+            # Partial match e.g. "Noto Sans CJK TC Regular"
+            for inst in installed:
+                if name.lower() in inst.lower() and inst not in chosen_list:
+                    chosen_list.append(inst)
+
+    if not chosen_list:
+        chosen_list = preferred_fonts
+
+    plt.rcParams["font.family"] = "sans-serif"
+    plt.rcParams["font.sans-serif"] = chosen_list + ["DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+    return chosen_list[0]
+
+
+def parse_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if math.isnan(value) or math.isinf(value):
+            return None
+        return float(value)
+    text = str(value).strip()
+    if not text or text in {"-", "--", "---", "N/A", "nan", "NaN", "None"}:
+        return None
+    cleaned = (
+        text.replace(",", "")
+        .replace("%", "")
+        .replace("+", "")
+        .replace("元", "")
+        .strip()
+    )
+    try:
+        num = float(cleaned)
+        if math.isnan(num) or math.isinf(num):
+            return None
+        return num
+    except ValueError:
+        return None
+
+
+def parse_roc_or_iso_date(raw: str) -> str:
+    """Normalize ROC date (e.g. '115/06/15', '1150615') or ISO date to YYYY-MM-DD."""
+    text = str(raw or "").strip()
+    if not text or text in {"-", "--"}:
+        return ""
+    if "/" in text:
+        parts = text.split("/")
+        if len(parts) == 3 and all(p.strip().isdigit() for p in parts):
+            y = int(parts[0].strip())
+            if y < 1911:
+                y += 1911
+            return f"{y:04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
+    if "-" in text and len(text) >= 8:
+        parts = text.split("-")
+        if len(parts) == 3 and parts[0].isdigit():
+            y = int(parts[0])
+            if y < 1911:
+                y += 1911
+            return f"{y:04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if len(digits) == 7:
+        y = int(digits[:3]) + 1911
+        return f"{y:04d}-{digits[3:5]}-{digits[5:7]}"
+    if len(digits) == 8:
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    return text
+
+
+def compute_years_to_maturity(due_date_str: str, ref_dt: datetime) -> float:
+    norm = parse_roc_or_iso_date(due_date_str)
+    if not norm or len(norm) < 10:
+        return 2.0
+    try:
+        due = datetime.strptime(norm[:10], "%Y-%m-%d").date()
+        delta_days = (due - ref_dt.date()).days
+        return max(0.05, delta_days / 365.0)
+    except ValueError:
+        return 2.0
+
+
+def load_my_watchlist(csv_path: str | Path = DEFAULT_WATCHLIST_PATH) -> dict[str, WatchlistEntry]:
+    """Load my_watchlist.csv keyed by cb_id."""
+    path = Path(csv_path)
+    if not path.exists():
+        return {}
+    entries: dict[str, WatchlistEntry] = {}
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            if not row:
+                continue
+            norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            cb_id = norm.get("cb_id", "")
+            if not cb_id or cb_id.startswith("#"):
+                continue
+            tcri_val = parse_float(norm.get("tcri"))
+            entries[cb_id] = WatchlistEntry(
+                cb_id=cb_id,
+                cb_name=norm.get("cb_name", cb_id),
+                conv_price=parse_float(norm.get("conv_price")),
+                due_date=parse_roc_or_iso_date(norm.get("due_date", "")),
+                tcri=tcri_val if tcri_val is not None else 5.0,
+            )
+    return entries
+
+
+def get_tpex_reference_date() -> datetime:
+    """HEAD https://www.tpex.org.tw/zh-tw/ to align reference date with TPEx server."""
+    tw_tz = timezone(timedelta(hours=8))
+    try:
+        resp = requests.head(
+            TPEX_BASE_HEAD_URL, headers=HTTP_HEADERS, timeout=10, allow_redirects=True
+        )
+        date_hdr = resp.headers.get("Date")
+        if date_hdr:
+            parsed = email.utils.parsedate_to_datetime(date_hdr)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(tw_tz)
+    except Exception:
+        pass
+    return get_taiwan_now()
+
+
+def _download_tpex_csv_rows(url: str, timeout: int = REQUEST_TIMEOUT_SECONDS) -> list[list[str]] | None:
+    try:
+        resp = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
+        if resp.status_code != 200 or not resp.content:
+            return None
+        text = resp.content.decode("cp950", errors="replace")
+        # Detect HTML error page disguised as 200
+        if "<html" in text[:300].lower():
+            return None
+        rows = list(csv.reader(io.StringIO(text)))
+        return rows if len(rows) >= 3 else None
+    except Exception:
+        return None
+
+
+def _find_header_index(rows: list[list[str]], required_keywords: tuple[str, ...]) -> int | None:
+    for idx, row in enumerate(rows[:12]):
+        joined = ",".join(c.strip() for c in row)
+        if all(kw in joined for kw in required_keywords):
+            return idx
+    return None
+
+
+def parse_tpex_daily_quotes_csv(rows: list[list[str]], trade_date: str) -> dict[str, TPExDailyQuote]:
+    """Parse TPEx RSTA3104 / RSta0113 cp950 CSV rows into TPExDailyQuote dict."""
+    hdr_idx = _find_header_index(rows, ("代號", "名稱"))
+    if hdr_idx is None:
+        hdr_idx = _find_header_index(rows, ("代號", "簡稱"))
+    if hdr_idx is None:
+        hdr_idx = _find_header_index(rows, ("代號", "收盤"))
+    if hdr_idx is None:
+        return {}
+    headers = [c.strip().replace(" ", "") for c in rows[hdr_idx]]
+
+    def col_idx(candidates: tuple[str, ...]) -> int | None:
+        for cand in candidates:
+            for i, h in enumerate(headers):
+                if cand in h:
+                    return i
+        return None
+
+    idx_code = col_idx(("債券代號", "代號"))
+    idx_name = col_idx(("債券簡稱", "簡稱", "名稱"))
+    idx_close = col_idx(("收盤", "收盤價"))
+    idx_ref = col_idx(("參考價", "日參考價", "昨收", "開盤"))
+    idx_vol_gen = col_idx(("一般交易成交張數", "一般成交張數", "成交張數", "成交單位", "單位"))
+    idx_vol_neg = col_idx(("議價交易成交張數", "議價成交張數", "議價張數"))
+
+    if idx_code is None:
+        return {}
+
+    quotes: dict[str, TPExDailyQuote] = {}
+    for row in rows[hdr_idx + 1 :]:
+        if len(row) <= idx_code:
+            continue
+        cb_id = row[idx_code].strip()
+        if not re.match(r"^[0-9A-Za-z]{4,6}$", cb_id):
+            continue
+        name = row[idx_name].strip() if idx_name is not None and idx_name < len(row) else cb_id
+        close_val = parse_float(row[idx_close]) if idx_close is not None and idx_close < len(row) else None
+        ref_val = parse_float(row[idx_ref]) if idx_ref is not None and idx_ref < len(row) else None
+        effective_price = close_val if (close_val is not None and close_val > 0) else ref_val
+        if effective_price is None or effective_price <= 0:
+            continue
+
+        vol_gen = parse_float(row[idx_vol_gen]) if idx_vol_gen is not None and idx_vol_gen < len(row) else 0.0
+        vol_neg = parse_float(row[idx_vol_neg]) if idx_vol_neg is not None and idx_vol_neg < len(row) else 0.0
+        total_vol = (vol_gen or 0.0) + (vol_neg or 0.0)
+
+        quotes[cb_id] = TPExDailyQuote(
+            cb_id=cb_id,
+            cb_name=name or cb_id,
+            cb_price=effective_price,
+            ref_price=ref_val,
+            cb_volume=total_vol,
+            trade_date=trade_date,
+        )
+    return quotes
+
+
+def parse_tpex_dashboard_csv(rows: list[list[str]]) -> dict[str, TPExDashboardInfo]:
+    """Parse TPEx RSdrs001 public CB dashboard cp950 CSV rows."""
+    hdr_idx = _find_header_index(rows, ("代號", "轉換價"))
+    if hdr_idx is None:
+        hdr_idx = _find_header_index(rows, ("債券代號",))
+    if hdr_idx is None:
+        return {}
+    headers = [c.strip().replace(" ", "") for c in rows[hdr_idx]]
+
+    def col_idx(candidates: tuple[str, ...]) -> int | None:
+        for cand in candidates:
+            for i, h in enumerate(headers):
+                if cand in h:
+                    return i
+        return None
+
+    idx_code = col_idx(("債券代號", "轉換公司債代號", "代號"))
+    idx_name = col_idx(("債券簡稱", "簡稱", "名稱"))
+    idx_stock = col_idx(("標的股代號", "發行公司代號", "股票代號", "母股代號"))
+    idx_conv = col_idx(("最新轉換價格", "轉換價格", "轉換價"))
+    idx_due = col_idx(("到期日", "發行到期日"))
+    idx_call = col_idx(("強制贖回起日", "強贖起日", "提前贖回起日", "最近強制贖回"))
+    idx_delist = col_idx(("終止櫃檯買賣日", "終止掛牌日", "下櫃日"))
+    idx_out_pct = col_idx(("流通在外餘額比率", "餘額比率", "未轉換餘額比率"))
+    idx_ref_stock = col_idx(("參考股價", "標的股參考價", "標的收盤價"))
+
+    if idx_code is None or idx_conv is None:
+        return {}
+
+    dashboard: dict[str, TPExDashboardInfo] = {}
+    for row in rows[hdr_idx + 1 :]:
+        if len(row) <= max(idx_code, idx_conv):
+            continue
+        cb_id = row[idx_code].strip()
+        if not re.match(r"^[0-9A-Za-z]{4,6}$", cb_id):
+            continue
+        conv_price = parse_float(row[idx_conv])
+        if conv_price is None or conv_price <= 0:
+            continue
+
+        cb_name = row[idx_name].strip() if idx_name is not None and idx_name < len(row) else cb_id
+        stock_id = (
+            row[idx_stock].strip()
+            if idx_stock is not None and idx_stock < len(row) and row[idx_stock].strip()
+            else cb_id[:4]
+        )
+        due_date = (
+            parse_roc_or_iso_date(row[idx_due])
+            if idx_due is not None and idx_due < len(row)
+            else ""
+        )
+        call_start = (
+            parse_roc_or_iso_date(row[idx_call])
+            if idx_call is not None and idx_call < len(row)
+            else ""
+        )
+        delist_date = (
+            parse_roc_or_iso_date(row[idx_delist])
+            if idx_delist is not None and idx_delist < len(row)
+            else ""
+        )
+        out_pct = (
+            parse_float(row[idx_out_pct])
+            if idx_out_pct is not None and idx_out_pct < len(row)
+            else None
+        )
+        ref_stock = (
+            parse_float(row[idx_ref_stock])
+            if idx_ref_stock is not None and idx_ref_stock < len(row)
+            else None
+        )
+
+        dashboard[cb_id] = TPExDashboardInfo(
+            cb_id=cb_id,
+            cb_name=cb_name or cb_id,
+            stock_id=stock_id,
+            conv_price=conv_price,
+            due_date=due_date,
+            call_start_date=call_start,
+            delist_date=delist_date,
+            outstanding_pct=out_pct,
+            ref_stock_price=ref_stock,
+        )
+    return dashboard
+
+
+def fetch_tpex_trading_day_csvs(
+    ref_date: datetime | None = None,
+) -> tuple[dict[str, TPExDailyQuote], dict[str, TPExDashboardInfo], str]:
+    """Search backwards up to 8 calendar days (skipping Sat/Sun) for latest TPEx CB CSVs."""
+    base_dt = ref_date or get_tpex_reference_date()
+    daily_quotes: dict[str, TPExDailyQuote] = {}
+    dashboard: dict[str, TPExDashboardInfo] = {}
+    found_date = ""
+
+    for offset in range(0, 9):
+        candidate = base_dt - timedelta(days=offset)
+        if candidate.weekday() >= 5:
+            continue
+        year = candidate.strftime("%Y")
+        ym = candidate.strftime("%Y%m")
+        ymd = candidate.strftime("%Y%m%d")
+        iso_date = candidate.strftime("%Y-%m-%d")
+
+        if not daily_quotes:
+            for tmpl in (TPEX_CB_DAILY_RSTA3104, TPEX_CB_DAILY_RSTA0113):
+                rows = _download_tpex_csv_rows(tmpl.format(year=year, ym=ym, ymd=ymd))
+                if rows:
+                    parsed = parse_tpex_daily_quotes_csv(rows, iso_date)
+                    if parsed:
+                        daily_quotes = parsed
+                        found_date = iso_date
+                        break
+
+        if not dashboard:
+            dash_rows = _download_tpex_csv_rows(
+                TPEX_CB_PUBLIC_RSDRS001.format(year=year, ym=ym, ymd=ymd)
+            )
+            if dash_rows:
+                parsed_dash = parse_tpex_dashboard_csv(dash_rows)
+                if parsed_dash:
+                    dashboard = parsed_dash
+                    if not found_date:
+                        found_date = iso_date
+
+        if daily_quotes and dashboard:
+            break
+
+    return daily_quotes, dashboard, found_date
+
+
+def fetch_historical_called_cases() -> list[str]:
+    """Probe historical TPEx RSdrs001 snapshots (20260615, 20251015) for forced-call case context."""
+    cases: list[str] = []
+    for ymd in HISTORICAL_CALL_DATES:
+        url = TPEX_CB_PUBLIC_RSDRS001.format(year=ymd[:4], ym=ymd[:6], ymd=ymd)
+        rows = _download_tpex_csv_rows(url, timeout=10)
+        if not rows:
+            continue
+        parsed = parse_tpex_dashboard_csv(rows)
+        for info in parsed.values():
+            if info.call_start_date or info.delist_date:
+                cases.append(
+                    f"{info.cb_id} {info.cb_name}（強贖起日：{info.call_start_date or '—'} / 終止掛牌：{info.delist_date or '—'}）"
+                )
+            if len(cases) >= 6:
+                return cases
+    return cases
+
+
+def _fetch_yf_history(symbol: str, period: str = "3mo") -> pd.DataFrame | None:
+    if yf is None:
+        return None
+    try:
+        hist = yf.Ticker(symbol).history(period=period, interval="1d", auto_adjust=False)
+        if hist is None or hist.empty or "Close" not in hist.columns:
+            return None
+        hist = hist.dropna(subset=["Close"])
+        return hist if not hist.empty else None
+    except Exception:
+        return None
+
+
+def fetch_yfinance_cb_price(cb_id: str) -> float | None:
+    """Secondary CB close lookup via Yahoo Finance ({cb_id}.TWO / .TW, period=1mo)."""
+    for suffix in (".TWO", ".TW"):
+        hist = _fetch_yf_history(f"{cb_id}{suffix}", period="1mo")
+        if hist is not None and not hist.empty:
+            val = parse_float(hist["Close"].iloc[-1])
+            if val is not None and val > 0:
+                return val
+    return None
+
+
+def fetch_stock_metrics_yfinance(
+    stock_id: str,
+    conv_price: float,
+    fallback_ref_price: float | None = None,
+) -> tuple[float | None, float | None, float, int, str]:
+    """Fetch underlying stock daily K via yfinance (3mo, >=15 bars) and compute MA20/vol_ratio/130% days.
+
+    Returns (stock_price, ma20, vol_ratio, days_above_130, source).
+    """
+    code = str(stock_id or "").strip()
+    if not code:
+        return None, None, 1.0, 0, "無母股代號"
+
+    suffix_order = (".TWO", ".TW") if code in KNOWN_TWO_STOCKS else (".TW", ".TWO")
+    call_threshold = conv_price * 1.30 if conv_price > 0 else None
+
+    for suffix in suffix_order:
+        symbol = f"{code}{suffix}"
+        hist = _fetch_yf_history(symbol, period="3mo")
+        if hist is None or len(hist) < 15:
+            continue
+
+        closes = hist["Close"].astype(float)
+        latest_price = parse_float(closes.iloc[-1])
+        if latest_price is None or latest_price <= 0:
+            continue
+
+        ma20 = parse_float(closes.tail(20).mean()) if len(closes) >= 20 else parse_float(closes.mean())
+
+        vol_ratio = 1.0
+        if "Volume" in hist.columns:
+            vols = hist["Volume"].dropna().astype(float)
+            if len(vols) >= 6:
+                latest_vol = parse_float(vols.iloc[-1]) or 0.0
+                avg_vol = parse_float(vols.iloc[-21:-1].mean() if len(vols) > 21 else vols.iloc[:-1].mean())
+                if avg_vol and avg_vol > 0:
+                    vol_ratio = latest_vol / avg_vol
+
+        days_above_130 = 0
+        if call_threshold and call_threshold > 0:
+            recent_30 = closes.tail(30)
+            days_above_130 = int((recent_30 >= call_threshold).sum())
+
+        return latest_price, ma20, vol_ratio, days_above_130, f"yfinance ({symbol})"
+
+    if fallback_ref_price is not None and fallback_ref_price > 0:
+        days_130 = 1 if (call_threshold and fallback_ref_price >= call_threshold) else 0
+        return fallback_ref_price, None, 1.0, days_130, "TPEx 參考股價"
+
+    return None, None, 1.0, 0, "無法取得現股報價"
+
+
+def fetch_mops_announcements(stock_id: str, executed_at: datetime) -> list[str]:
+    """Query MOPS t05st01 ROC-year material announcements and filter CB/capex keywords."""
+    if not stock_id:
+        return []
+    roc_year = str(executed_at.year - 1911)
+    payload = {
+        "encodeURIComponent": "1",
+        "step": "1",
+        "firstin": "1",
+        "off": "1",
+        "keyword4": "",
+        "code1": "",
+        "TYPEK2": "",
+        "checkbtn": "",
+        "queryName": "co_id",
+        "inpuType": "co_id",
+        "TYPEK": "all",
+        "co_id": stock_id,
+        "year": roc_year,
+    }
+    try:
+        resp = requests.post(
+            MOPS_AJAX_URL, data=payload, headers=HTTP_HEADERS, timeout=12
+        )
+        if resp.status_code != 200 or not resp.text:
+            return []
+        soup = BeautifulSoup(resp.text, "lxml")
+        matched: list[str] = []
+        total_chars = 0
+        for tr in soup.find_all("tr"):
+            cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+            line = "｜".join(c for c in cells if c)
+            if not line or len(line) < 8:
+                continue
+            if any(kw in line for kw in MOPS_KEYWORDS):
+                snippet = line[:200]
+                if snippet in matched:
+                    continue
+                if total_chars + len(snippet) > 750:
+                    break
+                matched.append(snippet)
+                total_chars += len(snippet)
+                if len(matched) >= 4:
+                    break
+        return matched
+    except Exception:
+        return []
+
+
+def _init_story_cache(db_path: str | Path = STORY_CACHE_DB) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS news_cache (
+            cache_key TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            fetched_at INTEGER NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def fetch_google_news_rss(
+    stock_id: str,
+    stock_name: str,
+    cache_db_path: str | Path = STORY_CACHE_DB,
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Fetch up to 5 Google News RSS (when:7d) items with 1-day SQLite cache and scan bad news."""
+    query_label = f"{stock_name} {stock_id}".strip()
+    cache_key = f"news:{stock_id}:{stock_name}"
+    now_ts = int(time.time())
+
+    try:
+        with _init_story_cache(cache_db_path) as conn:
+            row = conn.execute(
+                "SELECT payload_json, fetched_at FROM news_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if row and (now_ts - int(row[1])) < STORY_CACHE_TTL_SECONDS:
+                cached_items = json.loads(row[0])
+                hits = scan_bad_news_keywords(cached_items)
+                return cached_items, hits
+    except Exception:
+        pass
+
+    q = f'({stock_name} OR {stock_id}) (營收 OR 財報 OR 法說會 OR 可轉債 OR 擴產 OR 砍單 OR 處置) when:7d'
+    items: list[dict[str, str]] = []
+    try:
+        resp = requests.get(
+            GOOGLE_NEWS_RSS_URL,
+            params={"q": q, "hl": "zh-TW", "gl": "TW", "ceid": "TW:zh-Hant"},
+            headers=HTTP_HEADERS,
+            timeout=12,
+        )
+        if resp.status_code == 200 and resp.content:
+            root = ET.fromstring(resp.content)
+            for item_el in root.findall(".//item")[:5]:
+                title = html.unescape((item_el.findtext("title") or "").strip())
+                link = (item_el.findtext("link") or "").strip()
+                pub_date = (item_el.findtext("pubDate") or "").strip()
+                if title:
+                    items.append(
+                        {"title": title, "link": link, "pub_date": pub_date}
+                    )
+    except Exception:
+        pass
+
+    if items:
+        try:
+            with _init_story_cache(cache_db_path) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO news_cache (cache_key, payload_json, fetched_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(cache_key) DO UPDATE SET
+                        payload_json = excluded.payload_json,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    (cache_key, json.dumps(items, ensure_ascii=False), now_ts),
+                )
+                conn.commit()
+        except Exception:
+            pass
+
+    return items, scan_bad_news_keywords(items)
+
+
+def scan_bad_news_keywords(news_items: list[dict[str, str]]) -> list[str]:
+    """Scan news headlines against the 14 risk/bad-news keywords."""
+    joined = " ".join(item.get("title", "") for item in news_items)
+    return [kw for kw in BAD_NEWS_KEYWORDS if kw in joined]
+
+
+def classify_neckline_status(stock_vs_conv_pct: float) -> str:
+    if abs(stock_vs_conv_pct) <= 5.0:
+        return "🚨頸線亮燈警戒"
+    if 5.0 < stock_vs_conv_pct <= 20.0:
+        return "★剛突破轉換價頸線"
+    if stock_vs_conv_pct > 20.0:
+        return "▲深度站上轉換價"
+    if -15.0 <= stock_vs_conv_pct < -5.0:
+        return "◆逼近轉換價頸線"
+    return "●轉換價頸線下方 (債底保護)"
+
+
+def classify_call_risk(
+    stock_price: float,
+    conv_price: float,
+    days_above_130: int,
+    call_start_date: str,
+    delist_date: str,
+) -> str:
+    if call_start_date or delist_date:
+        return "🚨已公告強贖"
+    call_threshold = conv_price * 1.30
+    if stock_price >= call_threshold or days_above_130 >= 15:
+        return "🚨強贖高警戒!"
+    if 1 <= days_above_130 <= 14:
+        return "⚠️強贖留意"
+    return "安全"
+
+
+def clamp(val: float, low: float, high: float) -> float:
+    return max(low, min(high, val))
+
+
+def build_cb_analytics(
+    cb_id: str,
+    cb_name: str,
+    stock_id: str,
+    cb_price: float,
+    cb_volume: float,
+    conv_price: float,
+    due_date: str,
+    tcri: float,
+    in_watchlist: bool,
+    trade_date: str,
+    call_start_date: str,
+    delist_date: str,
+    outstanding_pct: float | None,
+    ref_stock_price: float | None,
+    executed_at: datetime,
+    fetch_external_stories: bool = True,
+) -> CBAnalytics | None:
+    """Calculate all quantitative CB / CBAS / 130% call / momentum metrics for one CB."""
+    if cb_price <= 0 or conv_price <= 0:
+        return None
+
+    stock_price, ma20, vol_ratio, days_above_130, stock_source = fetch_stock_metrics_yfinance(
+        stock_id=stock_id,
+        conv_price=conv_price,
+        fallback_ref_price=ref_stock_price,
+    )
+    if stock_price is None or stock_price <= 0:
+        return None
+
+    parity = (100.0 / conv_price) * stock_price
+    premium_rate = ((cb_price - parity) / parity) * 100.0 if parity > 0 else 0.0
+    stock_vs_conv_pct = ((stock_price - conv_price) / conv_price) * 100.0
+    neckline_status = classify_neckline_status(stock_vs_conv_pct)
+
+    years_to_maturity = compute_years_to_maturity(due_date, executed_at)
+    annual_opt_rate = 1.6 + (tcri * 0.22)
+    cbas_time_cost = min(years_to_maturity, 3.0) * annual_opt_rate
+    cbas_premium = max(2.0, max(0.0, cb_price - 100.0) + cbas_time_cost)
+    cbas_cost_per_lot = cbas_premium * 1000.0
+    nominal_leverage = 100.0 / cbas_premium
+    effective_leverage = parity / cbas_premium
+    breakeven_price = conv_price * (100.0 + cbas_premium) / 100.0
+
+    call_threshold = conv_price * 1.30
+    call_risk_status = classify_call_risk(
+        stock_price=stock_price,
+        conv_price=conv_price,
+        days_above_130=days_above_130,
+        call_start_date=call_start_date,
+        delist_date=delist_date,
+    )
+
+    ma20_bonus = 8.0 if (ma20 is not None and stock_price >= ma20) else 0.0
+    if abs(stock_vs_conv_pct) <= 5.0:
+        neck_bonus = 18.0
+    elif 5.0 < stock_vs_conv_pct <= 25.0:
+        neck_bonus = 12.0
+    else:
+        neck_bonus = 0.0
+
+    momentum_score = (
+        (25.0 - clamp(premium_rate, -15.0, 40.0)) * 0.8
+        + min(vol_ratio, 3.0) * 10.0
+        + min(cb_volume, 1000.0) / 40.0
+        + ma20_bonus
+        + neck_bonus
+    )
+
+    clean_stock_name = re.sub(r"[一二三四五六七八九十甲乙丙丁\d]+$", "", cb_name).strip() or cb_name
+    mops_summary: list[str] = []
+    news_items: list[dict[str, str]] = []
+    bad_news_hits: list[str] = []
+    if fetch_external_stories:
+        mops_summary = fetch_mops_announcements(stock_id, executed_at)
+        news_items, bad_news_hits = fetch_google_news_rss(stock_id, clean_stock_name)
+
+    return CBAnalytics(
+        cb_id=cb_id,
+        cb_name=cb_name,
+        stock_id=stock_id,
+        stock_name=clean_stock_name,
+        in_watchlist=in_watchlist,
+        tcri=tcri,
+        trade_date=trade_date,
+        cb_price=cb_price,
+        cb_volume=cb_volume,
+        conv_price=conv_price,
+        due_date=due_date,
+        years_to_maturity=years_to_maturity,
+        call_start_date=call_start_date,
+        delist_date=delist_date,
+        outstanding_pct=outstanding_pct,
+        stock_price=stock_price,
+        ma20=ma20,
+        vol_ratio=vol_ratio,
+        stock_source=stock_source,
+        parity=parity,
+        premium_rate=premium_rate,
+        stock_vs_conv_pct=stock_vs_conv_pct,
+        neckline_status=neckline_status,
+        annual_opt_rate=annual_opt_rate,
+        cbas_time_cost=cbas_time_cost,
+        cbas_premium=cbas_premium,
+        cbas_cost_per_lot=cbas_cost_per_lot,
+        nominal_leverage=nominal_leverage,
+        effective_leverage=effective_leverage,
+        breakeven_price=breakeven_price,
+        call_threshold=call_threshold,
+        days_above_130=days_above_130,
+        call_risk_status=call_risk_status,
+        momentum_score=momentum_score,
+        mops_summary=mops_summary,
+        news_items=news_items,
+        bad_news_hits=bad_news_hits,
+    )
+
+
+def fetch_tpex_cb_market_data(
+    watchlist_path: str | Path = DEFAULT_WATCHLIST_PATH,
+    executed_at: datetime | None = None,
+) -> tuple[list[CBAnalytics], str, dict[str, TPExDailyQuote], dict[str, TPExDashboardInfo]]:
+    """Build weekly CB pool: Tier 1 watchlist + Tier 2 up to 10 active market focus CBs."""
+    now_dt = executed_at or get_taiwan_now()
+    watchlist = load_my_watchlist(watchlist_path)
+    ref_date = get_tpex_reference_date()
+    daily_quotes, dashboard, trade_date = fetch_tpex_trading_day_csvs(ref_date)
+
+    results: list[CBAnalytics] = []
+    seen_ids: set[str] = set()
+
+    # Tier 1: Watchlist items (never use fake prices if real market price/conv missing)
+    for cb_id, w_entry in watchlist.items():
+        dq = daily_quotes.get(cb_id)
+        dash = dashboard.get(cb_id)
+
+        cb_price = dq.cb_price if dq else fetch_yfinance_cb_price(cb_id)
+        conv_price = dash.conv_price if dash else w_entry.conv_price
+        if cb_price is None or cb_price <= 0 or conv_price is None or conv_price <= 0:
+            print(f"[watchlist] Skip {cb_id} {w_entry.cb_name}: missing real market price/conv_price.")
+            continue
+
+        analytics = build_cb_analytics(
+            cb_id=cb_id,
+            cb_name=(dash.cb_name if dash else None) or (dq.cb_name if dq else None) or w_entry.cb_name,
+            stock_id=dash.stock_id if dash else cb_id[:4],
+            cb_price=cb_price,
+            cb_volume=dq.cb_volume if dq else 0.0,
+            conv_price=conv_price,
+            due_date=(dash.due_date if dash and dash.due_date else w_entry.due_date),
+            tcri=w_entry.tcri,
+            in_watchlist=True,
+            trade_date=(dq.trade_date if dq else trade_date) or now_dt.strftime("%Y-%m-%d"),
+            call_start_date=dash.call_start_date if dash else "",
+            delist_date=dash.delist_date if dash else "",
+            outstanding_pct=dash.outstanding_pct if dash else None,
+            ref_stock_price=dash.ref_stock_price if dash else None,
+            executed_at=now_dt,
+            fetch_external_stories=True,
+        )
+        if analytics is not None:
+            results.append(analytics)
+            seen_ids.add(cb_id)
+
+    # Tier 2: Active focus pool across full TPEx market (max 10 non-watchlist)
+    candidates: list[tuple[bool, float, str, TPExDailyQuote, TPExDashboardInfo]] = []
+    for cb_id, dq in daily_quotes.items():
+        if cb_id in seen_ids:
+            continue
+        dash = dashboard.get(cb_id)
+        if dash is None:
+            continue
+        if not (95.0 <= dq.cb_price <= 145.0):
+            continue
+        if dash.conv_price <= 0 or dq.cb_volume < 80:
+            continue
+
+        near_neck = False
+        if dash.ref_stock_price and dash.ref_stock_price > 0:
+            dist = abs((dash.ref_stock_price - dash.conv_price) / dash.conv_price)
+            near_neck = dist <= 0.065
+
+        candidates.append((near_neck, dq.cb_volume, cb_id, dq, dash))
+
+    candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    for _, _, cb_id, dq, dash in candidates[:10]:
+        analytics = build_cb_analytics(
+            cb_id=cb_id,
+            cb_name=dash.cb_name or dq.cb_name,
+            stock_id=dash.stock_id or cb_id[:4],
+            cb_price=dq.cb_price,
+            cb_volume=dq.cb_volume,
+            conv_price=dash.conv_price,
+            due_date=dash.due_date,
+            tcri=5.0,
+            in_watchlist=False,
+            trade_date=dq.trade_date or trade_date,
+            call_start_date=dash.call_start_date,
+            delist_date=dash.delist_date,
+            outstanding_pct=dash.outstanding_pct,
+            ref_stock_price=dash.ref_stock_price,
+            executed_at=now_dt,
+            fetch_external_stories=True,
+        )
+        if analytics is not None:
+            results.append(analytics)
+            seen_ids.add(cb_id)
+
+    # Final sort: Watchlist first, then momentum_score descending
+    results.sort(key=lambda x: (x.in_watchlist, x.momentum_score), reverse=True)
+    return results, trade_date or now_dt.strftime("%Y-%m-%d"), daily_quotes, dashboard
+
+
+def select_best_gemini_model(client: Any) -> str | None:
+    """Dynamically pick highest-priority Gemini/Gemma model excluding deprecated/non-text models."""
+    try:
+        available_names: list[str] = []
+        for m in client.models.list():
+            name = str(getattr(m, "name", "") or "").replace("models/", "")
+            if not name:
+                continue
+            low = name.lower()
+            if any(skip in low for skip in GEMINI_SKIP_TOKENS):
+                continue
+            if "gemini" in low or "gemma" in low:
+                available_names.append(name)
+
+        for preferred in GEMINI_PREFERRED_MODELS:
+            for avail in available_names:
+                if avail == preferred or avail.startswith(preferred):
+                    return avail
+
+        return available_names[0] if available_names else None
+    except Exception:
+        return None
+
+
+def _build_quant_markdown_table(items: list[CBAnalytics]) -> str:
+    lines = [
+        "| 自選 | 代號 | 名稱 | CB價 | 轉換價 | 母股價 | 距轉換價 | Parity | 溢價率 | CBAS權利金 | 實質槓桿 | 兩平股價 | 強贖風險 | 量(張) | 動能分 | 頸線雷達 |",
+        "| :---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |",
+    ]
+    for it in items:
+        wl = "⭐" if it.in_watchlist else "—"
+        lines.append(
+            f"| {wl} | {it.cb_id} | {it.cb_name} | {it.cb_price:.2f} | {it.conv_price:.2f} | "
+            f"{it.stock_price:.2f} | {it.stock_vs_conv_pct:+.1f}% | {it.parity:.1f} | "
+            f"{it.premium_rate:+.1f}% | {it.cbas_premium:.2f} | {it.effective_leverage:.2f}x | "
+            f"{it.breakeven_price:.1f} | {it.call_risk_status} | {it.cb_volume:,.0f} | "
+            f"{it.momentum_score:.1f} | {it.neckline_status} |"
+        )
+    return "\n".join(lines)
+
+
+def _generate_fallback_weekly_report(
+    items: list[CBAnalytics],
+    trade_date: str,
+    historical_cases: list[str],
+) -> str:
+    table_md = _build_quant_markdown_table(items)
+    neck_alerts = [it for it in items if abs(it.stock_vs_conv_pct) <= 5.0]
+    breakouts = [it for it in items if 5.0 < it.stock_vs_conv_pct <= 20.0]
+    call_risks = [it for it in items if it.call_risk_status != "安全" or it.bad_news_hits]
+
+    lines = [
+        f"## 一、 本週市場總覽與題材結構（資料日：{trade_date}）",
+        "",
+        f"本週共納入 **{len(items)}** 檔台股可轉債標的（含自選清單 `{sum(1 for i in items if i.in_watchlist)}` 檔與全市場高動能/頸線焦點 `{sum(1 for i in items if not i.in_watchlist)}` 檔）。",
+        "",
+        table_md,
+        "",
+        "## 二、 轉換價頸線突破雷達（±5% 亮燈警戒）",
+        "",
+    ]
+    if neck_alerts or breakouts:
+        lines.extend(
+            [
+                "| 代號 | 名稱 | CB價 | 距轉換價 | 溢價率 | CBAS實質槓桿 | 雷達狀態 |",
+                "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for it in neck_alerts + breakouts:
+            lines.append(
+                f"| {it.cb_id} | {it.cb_name} | {it.cb_price:.2f} | {it.stock_vs_conv_pct:+.1f}% | "
+                f"{it.premium_rate:+.1f}% | {it.effective_leverage:.2f}x | {it.neckline_status} |"
+            )
+    else:
+        lines.append("- 本週池中暫無位於 ±5% 頸線或剛突破 5%~20% 之標的。")
+
+    lines.extend(["", "## 三、 CBAS 選擇權拆解與槓桿效率評估", ""])
+    top_cbas = sorted(items, key=lambda x: x.effective_leverage, reverse=True)[:6]
+    lines.extend(
+        [
+            "| 代號 | 名稱 | TCRI | 剩餘年限 | 權利金(百元) | 每張成本(元) | 實質槓桿 | 損益兩平股價 |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for it in top_cbas:
+        lines.append(
+            f"| {it.cb_id} | {it.cb_name} | {it.tcri:.0f} | {it.years_to_maturity:.2f} | "
+            f"{it.cbas_premium:.2f} | {it.cbas_cost_per_lot:,.0f} | {it.effective_leverage:.2f}x | {it.breakeven_price:.2f} |"
+        )
+
+    lines.extend(["", "## 四、 130% 強制贖回與利空風險健檢", ""])
+    if call_risks:
+        lines.extend(
+            [
+                "| 代號 | 名稱 | 強贖門檻 | 近30日達標天數 | 強贖狀態 | 新聞利空掃描 |",
+                "| --- | --- | ---: | ---: | --- | --- |",
+            ]
+        )
+        for it in call_risks:
+            bad = "、".join(it.bad_news_hits) if it.bad_news_hits else "無"
+            lines.append(
+                f"| {it.cb_id} | {it.cb_name} | {it.call_threshold:.2f} | {it.days_above_130} | {it.call_risk_status} | {bad} |"
+            )
+    else:
+        lines.append("- 本週追蹤標的皆尚未觸及 130% 強贖警戒或掃出重大利空關鍵字。")
+    if historical_cases:
+        lines.append("")
+        lines.append(f"- 歷史下櫃/強贖參考案例：{'；'.join(historical_cases[:3])}")
+
+    lines.extend(["", "## 五、 近期重訊、新聞與操作觀察重點", ""])
+    for it in items[:8]:
+        mops_txt = it.mops_summary[0][:90] if it.mops_summary else "近一年無特定 CB/資本支出重訊"
+        news_txt = it.news_items[0]["title"][:70] if it.news_items else "近 7 日無重大新聞"
+        lines.append(
+            f"- **{it.cb_id} {it.cb_name}**（{it.neckline_status}｜動能 `{it.momentum_score:.1f}`）：重訊「{mops_txt}」；新聞「{news_txt}」"
+        )
+    lines.append("")
+    lines.append("> 註：本報告為量化數據與公開資訊彙整（目前未呼叫 Gemini AI 或作為備援產出），不構成投資建議。")
+    return "\n".join(lines)
+
+
+def generate_gemini_weekly_report(
+    items: list[CBAnalytics],
+    trade_date: str,
+    historical_cases: list[str],
+) -> tuple[str, str]:
+    """Call Gemini (dynamic model selection + RAG injection) for 5-chapter CB weekly report."""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key or genai is None:
+        return _generate_fallback_weekly_report(items, trade_date, historical_cases), "Rule-Based Fallback"
+
+    query_terms = " ".join(
+        [f"{it.cb_id} {it.cb_name} {it.stock_id} {it.neckline_status} {it.call_risk_status}" for it in items]
+    )
+    expert_ctx = knowledge_base.format_knowledge_prompt(query_terms, mode="weekly")
+
+    structured_rows = []
+    for it in items:
+        structured_rows.append(
+            {
+                "cb_id": it.cb_id,
+                "cb_name": it.cb_name,
+                "stock_id": it.stock_id,
+                "in_watchlist": it.in_watchlist,
+                "cb_price": round(it.cb_price, 2),
+                "cb_volume": round(it.cb_volume, 0),
+                "conv_price": round(it.conv_price, 2),
+                "stock_price": round(it.stock_price, 2),
+                "ma20": round(it.ma20, 2) if it.ma20 else None,
+                "vol_ratio": round(it.vol_ratio, 2),
+                "parity": round(it.parity, 2),
+                "premium_rate_pct": round(it.premium_rate, 2),
+                "stock_vs_conv_pct": round(it.stock_vs_conv_pct, 2),
+                "neckline_status": it.neckline_status,
+                "cbas_premium": round(it.cbas_premium, 2),
+                "cbas_cost_ntd": round(it.cbas_cost_per_lot, 0),
+                "effective_leverage": round(it.effective_leverage, 2),
+                "breakeven_price": round(it.breakeven_price, 2),
+                "days_above_130": it.days_above_130,
+                "call_risk_status": it.call_risk_status,
+                "outstanding_pct": it.outstanding_pct,
+                "momentum_score": round(it.momentum_score, 2),
+                "mops": it.mops_summary,
+                "news": [n["title"] for n in it.news_items],
+                "bad_news_hits": it.bad_news_hits,
+            }
+        )
+
+    prompt = f"""你是一位資深台股可轉債（CB）與可轉債選擇權（CBAS）量化研究員，請根據以下真實市場數據（資料日：{trade_date}）、歷史強贖對照案例與專家知識庫，撰寫一份結構清晰、繁體中文、適合手機閱讀的「台股可轉債週報」。
+
+### 嚴格規範
+1. **必須使用標準 Markdown 表格**（不可用樹狀文字或 ASCII 框線），並嚴格分成以下 5 大章節：
+   - `## 一、 本週市場總覽與題材結構`
+   - `## 二、 轉換價頸線突破雷達（±5% 亮燈警戒）`
+   - `## 三、 CBAS 選擇權拆解與槓桿效率評估`
+   - `## 四、 130% 強制贖回與利空風險健檢`
+   - `## 五、 自選焦點深度點評與下週觀察策略`
+2. 嚴禁編造任何未出現在數據中的價格或日期。
+3. 在分析頸線突破、溢價收斂與強贖條款時，請自然融入專家知識庫的核心實戰心法。
+
+### 專家知識庫（RAG 注入）
+{expert_ctx}
+
+### 歷史強贖／下櫃參考案例
+{chr(10).join(historical_cases) if historical_cases else "（無額外歷史下櫃範例）"}
+
+### 本週真實量化數據（JSON）
+```json
+{json.dumps(structured_rows, ensure_ascii=False, indent=2)}
+```
+"""
+
+    try:
+        client = genai.Client(api_key=api_key)
+        model_name = select_best_gemini_model(client) or "gemini-3.5-flash"
+        response = client.models.generate_content(model=model_name, contents=prompt)
+        text = str(getattr(response, "text", "") or "").strip()
+        if text:
+            return text, model_name
+    except Exception as exc:
+        print(f"[gemini] Generation failed ({exc}); using rule-based fallback.")
+
+    return _generate_fallback_weekly_report(items, trade_date, historical_cases), "Rule-Based Fallback"
+
+
+def _convert_tree_text_to_table(text: str) -> str:
+    """Normalize ASCII tree bullets (├── / └──) into clean markdown bullets or table rows."""
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        cleaned = re.sub(r"^[│\s]*[├└]──\s*", "- ", line)
+        out_lines.append(cleaned)
+    return "\n".join(out_lines)
+
+
+def _render_md_table_to_png_bytes(md_table_lines: list[str]) -> bytes | None:
+    """Render a Markdown table block into a 180 DPI dark-theme PNG with automatic status colors."""
+    rows: list[list[str]] = []
+    for line in md_table_lines:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if all(re.match(r"^:?-{2,}:?$", c.replace(" ", "")) for c in cells if c):
+            continue
+        if cells:
+            rows.append(cells)
+
+    if len(rows) < 2:
+        return None
+
+    configure_matplotlib_chinese_font()
+    headers = rows[0]
+    body = rows[1:18]  # cap height for clean mobile readability
+    col_count = max(len(r) for r in [headers] + body)
+    headers = headers + [""] * (col_count - len(headers))
+    normalized_body = [r + [""] * (col_count - len(r)) for r in body]
+
+    max_lens = [
+        max(len(str(r[c])) for r in [headers] + normalized_body) for c in range(col_count)
+    ]
+    fig_w = clamp(sum(max(5, l * 1.15) for l in max_lens) * 0.14 + 1.2, 8.5, 20.0)
+    fig_h = clamp(0.65 + len(normalized_body) * 0.44, 2.2, 14.0)
+
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=180)
+    fig.patch.set_facecolor("#0f172a")
+    ax.set_facecolor("#0f172a")
+    ax.axis("off")
+
+    col_widths = [max(l, 4) for l in max_lens]
+    total_w = sum(col_widths)
+    norm_widths = [w / total_w for w in col_widths]
+
+    table = ax.table(
+        cellText=normalized_body,
+        colLabels=headers,
+        colWidths=norm_widths,
+        loc="center",
+        cellLoc="center",
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(9.0)
+    table.scale(1.0, 1.45)
+
+    for (r_idx, c_idx), cell in table.get_celld().items():
+        cell.set_edgecolor("#334155")
+        cell.set_linewidth(0.8)
+        if r_idx == 0:
+            cell.set_facecolor("#1e293b")
+            cell.set_text_props(color="#38bdf8", weight="bold")
+        else:
+            row_text = " ".join(normalized_body[r_idx - 1])
+            bg = "#0f172a" if r_idx % 2 == 1 else "#162033"
+            fg = "#e2e8f0"
+            if "頸線亮燈" in row_text or "🚨頸線" in row_text:
+                bg = "#422006"
+                fg = "#fde047"
+            elif "剛突破" in row_text or "★" in row_text:
+                bg = "#052e16"
+                fg = "#86efac"
+            if any(flag in row_text for flag in ("強贖", "🚨已公告", "🚨強贖", "砍單", "處置", "注意股")):
+                fg = "#f87171"
+            cell.set_facecolor(bg)
+            cell.set_text_props(color=fg)
+
+    buf = io.BytesIO()
+    plt.tight_layout(pad=0.35)
+    fig.savefig(buf, format="png", dpi=180, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def render_summary_table_png(items: list[CBAnalytics], out_path: str | Path) -> Path:
+    """Render 16-column structured summary PNG (TW_CB_Table_*.png)."""
+    md_table = _build_quant_markdown_table(items)
+    png_bytes = _render_md_table_to_png_bytes(md_table.splitlines())
+    path = Path(out_path)
+    if png_bytes:
+        path.write_bytes(png_bytes)
+    return path
+
+
+def render_dual_radar_chart_png(items: list[CBAnalytics], out_path: str | Path) -> Path:
+    """Render Parity scatter plot + Neckline Breakout Radar horizontal bar chart (TW_CB_Chart_*.png)."""
+    configure_matplotlib_chinese_font()
+    path = Path(out_path)
+    if not items:
+        return path
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 7), dpi=180)
+    fig.patch.set_facecolor("#0f172a")
+    for ax in (ax1, ax2):
+        ax.set_facecolor("#111827")
+        ax.tick_params(colors="#cbd5e1", labelsize=9)
+        for spine in ax.spines.values():
+            spine.set_color("#334155")
+
+    # Left: Parity vs CB Close Price Scatter
+    parities = [it.parity for it in items]
+    cb_prices = [it.cb_price for it in items]
+    colors = []
+    for it in items:
+        if "強贖" in it.call_risk_status or it.bad_news_hits:
+            colors.append("#ef4444")
+        elif abs(it.stock_vs_conv_pct) <= 5.0:
+            colors.append("#facc15")
+        elif 5.0 < it.stock_vs_conv_pct <= 20.0:
+            colors.append("#22c55e")
+        else:
+            colors.append("#38bdf8")
+
+    ax1.scatter(parities, cb_prices, c=colors, s=90, alpha=0.9, edgecolors="#f8fafc", linewidths=0.8)
+    max_xy = max(max(parities, default=120), max(cb_prices, default=120), 130) + 10
+    min_xy = max(50, min(min(parities, default=80), min(cb_prices, default=80)) - 10)
+    ax1.plot([min_xy, max_xy], [min_xy, max_xy], "--", color="#94a3b8", linewidth=1.2, label="平價線 (CB=Parity)")
+    ax1.axhline(100.0, color="#64748b", linestyle=":", linewidth=1.1, label="百元債底 (100)")
+    for it in items:
+        ax1.annotate(
+            f"{it.cb_id} {it.cb_name}",
+            (it.parity, it.cb_price),
+            textcoords="offset points",
+            xytext=(5, 4),
+            fontsize=8,
+            color="#e2e8f0",
+        )
+    ax1.set_title("CB 轉換價值 (Parity) vs 市價分布", color="#f8fafc", fontsize=12, fontweight="bold")
+    ax1.set_xlabel("轉換價值 Parity", color="#cbd5e1")
+    ax1.set_ylabel("CB 收盤價", color="#cbd5e1")
+    ax1.grid(True, color="#1e293b", linestyle="--", alpha=0.7)
+    ax1.legend(facecolor="#1e293b", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=8)
+
+    # Right: Neckline Breakout Radar Horizontal Bar Chart
+    sorted_items = sorted(items, key=lambda x: x.stock_vs_conv_pct)
+    labels = [f"{it.cb_id} {it.cb_name}" for it in sorted_items]
+    pcts = [it.stock_vs_conv_pct for it in sorted_items]
+    bar_colors = []
+    for it in sorted_items:
+        if "強贖" in it.call_risk_status or it.bad_news_hits:
+            bar_colors.append("#ef4444")
+        elif abs(it.stock_vs_conv_pct) <= 5.0:
+            bar_colors.append("#facc15")
+        elif 5.0 < it.stock_vs_conv_pct <= 20.0:
+            bar_colors.append("#22c55e")
+        else:
+            bar_colors.append("#38bdf8")
+
+    y_pos = range(len(sorted_items))
+    ax2.barh(list(y_pos), pcts, color=bar_colors, alpha=0.9)
+    ax2.axvspan(-5.0, 5.0, color="#facc15", alpha=0.12, label="±5% 頸線警戒帶")
+    ax2.axvline(0.0, color="#f8fafc", linewidth=1.0)
+    ax2.axvline(30.0, color="#ef4444", linestyle="--", linewidth=1.0, label="+30% 強贖線")
+    ax2.set_yticks(list(y_pos))
+    ax2.set_yticklabels(labels, fontsize=8.5, color="#e2e8f0")
+    for idx, val in enumerate(pcts):
+        ax2.text(
+            val + (0.8 if val >= 0 else -0.8),
+            idx,
+            f"{val:+.1f}%",
+            va="center",
+            ha="left" if val >= 0 else "right",
+            color="#f8fafc",
+            fontsize=8,
+        )
+    ax2.set_title("轉換價頸線突破雷達（母股距轉換價 %）", color="#f8fafc", fontsize=12, fontweight="bold")
+    ax2.set_xlabel("母股相對轉換價乖離 (%)", color="#cbd5e1")
+    ax2.grid(True, axis="x", color="#1e293b", linestyle="--", alpha=0.7)
+    ax2.legend(facecolor="#1e293b", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=8)
+
+    plt.tight_layout(pad=1.4)
+    fig.savefig(path, format="png", dpi=180, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return path
+
+
+def _encode_png_b64(path: str | Path) -> str:
+    p = Path(path)
+    if not p.exists():
+        return ""
+    return base64.b64encode(p.read_bytes()).decode("ascii")
+
+
+def _markdown_to_basic_html(md_text: str) -> str:
+    """Lightweight Markdown-to-HTML converter for interactive mobile report body."""
+    lines = md_text.splitlines()
+    html_parts: list[str] = []
+    in_table = False
+    table_header_done = False
+    in_list = False
+
+    def close_blocks() -> None:
+        nonlocal in_table, table_header_done, in_list
+        if in_table:
+            html_parts.append("</tbody></table></div>")
+            in_table = False
+            table_header_done = False
+        if in_list:
+            html_parts.append("</ul>")
+            in_list = False
+
+    def fmt_inline(txt: str) -> str:
+        escaped = html.escape(txt)
+        escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
+        escaped = re.sub(r"`(.+?)`", r"<code>\1</code>", escaped)
+        return escaped
+
+    for raw in lines:
+        s = raw.strip()
+        if not s:
+            close_blocks()
+            continue
+        if s.startswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if all(re.match(r"^:?-{2,}:?$", c.replace(" ", "")) for c in cells if c):
+                continue
+            if not in_table:
+                if in_list:
+                    html_parts.append("</ul>")
+                    in_list = False
+                html_parts.append('<div class="table-wrap"><table class="md-table"><thead><tr>')
+                for c in cells:
+                    html_parts.append(f"<th>{fmt_inline(c)}</th>")
+                html_parts.append("</tr></thead><tbody>")
+                in_table = True
+                table_header_done = True
+            else:
+                html_parts.append("<tr>")
+                for c in cells:
+                    html_parts.append(f"<td>{fmt_inline(c)}</td>")
+                html_parts.append("</tr>")
+            continue
+
+        if in_table and table_header_done:
+            html_parts.append("</tbody></table></div>")
+            in_table = False
+            table_header_done = False
+
+        if s.startswith("### "):
+            close_blocks()
+            html_parts.append(f"<h3>{fmt_inline(s[4:])}</h3>")
+        elif s.startswith("## "):
+            close_blocks()
+            html_parts.append(f"<h2>{fmt_inline(s[3:])}</h2>")
+        elif s.startswith("# "):
+            close_blocks()
+            html_parts.append(f"<h1>{fmt_inline(s[2:])}</h1>")
+        elif s.startswith(("- ", "* ")):
+            if not in_list:
+                html_parts.append("<ul>")
+                in_list = True
+            html_parts.append(f"<li>{fmt_inline(s[2:])}</li>")
+        elif s.startswith("> "):
+            close_blocks()
+            html_parts.append(f"<blockquote>{fmt_inline(s[2:])}</blockquote>")
+        else:
+            close_blocks()
+            html_parts.append(f"<p>{fmt_inline(s)}</p>")
+
+    close_blocks()
+    return "\n".join(html_parts)
+
+
+def render_interactive_html(
+    title: str,
+    subtitle: str,
+    items: list[CBAnalytics],
+    report_md: str,
+    table_png_path: str | Path,
+    chart_png_path: str | Path,
+    out_html_path: str | Path,
+) -> Path:
+    """Generate mobile-friendly interactive HTML report with search/filter + embedded PNGs."""
+    table_b64 = _encode_png_b64(table_png_path)
+    chart_b64 = _encode_png_b64(chart_png_path)
+    report_html = _markdown_to_basic_html(report_md)
+
+    rows_html: list[str] = []
+    for it in items:
+        tags = ["all"]
+        if it.in_watchlist:
+            tags.append("watchlist")
+        if abs(it.stock_vs_conv_pct) <= 5.0:
+            tags.append("neck")
+        if 5.0 < it.stock_vs_conv_pct <= 20.0:
+            tags.append("breakout")
+        if it.call_risk_status != "安全" or it.bad_news_hits:
+            tags.append("risk")
+
+        row_cls = ""
+        if "risk" in tags:
+            row_cls = "row-risk"
+        elif "neck" in tags:
+            row_cls = "row-neck"
+        elif "breakout" in tags:
+            row_cls = "row-breakout"
+
+        rows_html.append(
+            f'<tr class="{row_cls}" data-tags="{" ".join(tags)}" '
+            f'data-search="{html.escape(f"{it.cb_id} {it.cb_name} {it.stock_id}")}">'
+            f'<td>{"⭐" if it.in_watchlist else "—"}</td>'
+            f"<td><strong>{html.escape(it.cb_id)}</strong></td>"
+            f"<td>{html.escape(it.cb_name)}</td>"
+            f"<td>{it.cb_price:.2f}</td>"
+            f"<td>{it.conv_price:.2f}</td>"
+            f"<td>{it.stock_price:.2f}</td>"
+            f"<td>{it.stock_vs_conv_pct:+.1f}%</td>"
+            f"<td>{it.parity:.1f}</td>"
+            f"<td>{it.premium_rate:+.1f}%</td>"
+            f"<td>{it.cbas_premium:.2f}</td>"
+            f"<td>{it.effective_leverage:.2f}x</td>"
+            f"<td>{it.breakeven_price:.1f}</td>"
+            f"<td>{html.escape(it.call_risk_status)}</td>"
+            f"<td>{it.cb_volume:,.0f}</td>"
+            f"<td>{it.momentum_score:.1f}</td>"
+            f"<td>{html.escape(it.neckline_status)}</td>"
+            f"</tr>"
+        )
+
+    full_html = f"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{html.escape(title)}</title>
+<style>
+  :root {{ --bg:#0b1120; --card:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", "Microsoft JhengHei", sans-serif; background:var(--bg); color:var(--text); line-height:1.6; }}
+  .wrap {{ max-width: 1180px; margin: 0 auto; padding: 16px; }}
+  .hero {{ background: linear-gradient(135deg, #0f172a, #1e293b); border:1px solid var(--border); border-radius:14px; padding:18px; margin-bottom:16px; }}
+  .hero h1 {{ margin:0 0 6px; font-size:1.35rem; color:#f8fafc; }}
+  .hero p {{ margin:0; color:var(--muted); font-size:0.92rem; }}
+  .controls {{ display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; align-items:center; }}
+  .pill {{ background:#1e293b; color:#cbd5e1; border:1px solid #334155; border-radius:999px; padding:6px 12px; font-size:0.85rem; cursor:pointer; }}
+  .pill.active {{ background:#0284c7; color:#fff; border-color:#38bdf8; }}
+  .search {{ flex:1; min-width:180px; background:#111827; border:1px solid #334155; color:#f8fafc; border-radius:8px; padding:7px 12px; font-size:0.9rem; }}
+  .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:16px; }}
+  .table-wrap {{ overflow-x:auto; }}
+  table {{ width:100%; border-collapse:collapse; font-size:0.82rem; white-space:nowrap; }}
+  th, td {{ border:1px solid #1f2937; padding:7px 8px; text-align:right; }}
+  th {{ background:#1e293b; color:#38bdf8; position:sticky; top:0; text-align:center; }}
+  td:nth-child(1), td:nth-child(2), td:nth-child(3), td:nth-child(13), td:nth-child(16) {{ text-align:center; }}
+  tr.row-neck {{ background: rgba(250, 204, 21, 0.12); color:#fde047; }}
+  tr.row-breakout {{ background: rgba(34, 197, 94, 0.12); color:#86efac; }}
+  tr.row-risk {{ background: rgba(239, 68, 68, 0.14); color:#fca5a5; }}
+  .charts img {{ width:100%; height:auto; border-radius:10px; margin-top:10px; border:1px solid #1f2937; }}
+  .report h2 {{ color:#38bdf8; border-bottom:1px solid #1f2937; padding-bottom:6px; font-size:1.12rem; margin-top:20px; }}
+  .report h3 {{ color:#facc15; font-size:1rem; }}
+  .report blockquote {{ border-left:3px solid #38bdf8; margin:10px 0; padding:6px 12px; background:#0f172a; color:#cbd5e1; }}
+  @media (max-width:640px) {{ .hero h1 {{ font-size:1.12rem; }} table {{ font-size:0.75rem; }} }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <h1>{html.escape(title)}</h1>
+    <p>{html.escape(subtitle)}</p>
+  </div>
+
+  <div class="card">
+    <div class="controls">
+      <button class="pill active" onclick="filterRows('all', this)">全部 ({len(items)})</button>
+      <button class="pill" onclick="filterRows('watchlist', this)">⭐ 自選清單</button>
+      <button class="pill" onclick="filterRows('neck', this)">🚨 ±5%頸線警戒</button>
+      <button class="pill" onclick="filterRows('breakout', this)">★ 剛突破頸線</button>
+      <button class="pill" onclick="filterRows('risk', this)">⚠️ 強贖/利空</button>
+      <input id="q" class="search" type="search" placeholder="搜尋代號或名稱…" oninput="filterSearch(this.value)" />
+    </div>
+    <div class="table-wrap">
+      <table id="cbTable">
+        <thead>
+          <tr><th>自選</th><th>代號</th><th>名稱</th><th>CB價</th><th>轉換價</th><th>母股價</th><th>距轉換價</th><th>Parity</th><th>溢價率</th><th>CBAS權利金</th><th>實質槓桿</th><th>兩平股價</th><th>強贖風險</th><th>量(張)</th><th>動能分</th><th>頸線雷達</th></tr>
+        </thead>
+        <tbody>{"".join(rows_html)}</tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card charts">
+    <h2 style="margin-top:0;color:#38bdf8;">量化結構圖表</h2>
+    {f'<img src="data:image/png;base64,{table_b64}" alt="CB Summary Table" />' if table_b64 else ''}
+    {f'<img src="data:image/png;base64,{chart_b64}" alt="CB Dual Radar Chart" />' if chart_b64 else ''}
+  </div>
+
+  <div class="card report">
+    {report_html}
+  </div>
+</div>
+<script>
+let currentTag = 'all';
+function applyFilters() {{
+  const kw = (document.getElementById('q').value || '').trim().toLowerCase();
+  document.querySelectorAll('#cbTable tbody tr').forEach(tr => {{
+    const tags = tr.getAttribute('data-tags') || '';
+    const hay = (tr.getAttribute('data-search') || '').toLowerCase();
+    const okTag = currentTag === 'all' || tags.includes(currentTag);
+    const okKw = !kw || hay.includes(kw);
+    tr.style.display = (okTag && okKw) ? '' : 'none';
+  }});
+}}
+function filterRows(tag, btn) {{
+  currentTag = tag;
+  document.querySelectorAll('.pill').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  applyFilters();
+}}
+function filterSearch() {{ applyFilters(); }}
+</script>
+</body>
+</html>
+"""
+    path = Path(out_html_path)
+    path.write_text(full_html, encoding="utf-8")
+    return path
+
+
+def _split_sections_with_tables(md_text: str, max_len: int = 3500) -> list[dict[str, Any]]:
+    """Split Markdown report by major chapters (## ) and 3,500-char limit, extracting table PNGs."""
+    normalized = _convert_tree_text_to_table(md_text)
+    sections = re.split(r"(?m)(?=^##\s+)", normalized.strip())
+    chunks: list[dict[str, Any]] = []
+
+    for sec in sections:
+        sec = sec.strip()
+        if not sec:
+            continue
+        lines = sec.splitlines()
+        title = lines[0].lstrip("#").strip() if lines[0].startswith("#") else "CB 量化報告"
+        body_lines = lines[1:] if lines[0].startswith("#") else lines
+
+        # Extract first contiguous Markdown table if present
+        table_lines: list[str] = []
+        non_table_lines: list[str] = []
+        in_tbl = False
+        tbl_captured = False
+        for ln in body_lines:
+            if not tbl_captured and ln.strip().startswith("|"):
+                in_tbl = True
+                table_lines.append(ln)
+            else:
+                if in_tbl:
+                    in_tbl = False
+                    tbl_captured = True
+                    non_table_lines.append("*(以下數據表已轉為高解析表格圖片附於本卡片)*")
+                non_table_lines.append(ln)
+
+        table_png = _render_md_table_to_png_bytes(table_lines) if table_lines else None
+        text_body = "\n".join(non_table_lines).strip() or "（請見下方內嵌圖表）"
+
+        # Split over 3,500 chars cleanly by line
+        part_buf: list[str] = []
+        part_len = 0
+        part_idx = 1
+        for ln in text_body.splitlines():
+            if part_len + len(ln) + 1 > max_len and part_buf:
+                chunks.append(
+                    {
+                        "title": title if part_idx == 1 else f"{title}（續 {part_idx}）",
+                        "description": "\n".join(part_buf),
+                        "table_png": table_png if part_idx == 1 else None,
+                    }
+                )
+                part_buf = [ln]
+                part_len = len(ln) + 1
+                part_idx += 1
+            else:
+                part_buf.append(ln)
+                part_len += len(ln) + 1
+
+        if part_buf:
+            chunks.append(
+                {
+                    "title": title if part_idx == 1 else f"{title}（續 {part_idx}）",
+                    "description": "\n".join(part_buf),
+                    "table_png": table_png if part_idx == 1 else None,
+                }
+            )
+
+    return chunks
+
+
+def _embed_color_for_text(title: str, desc: str) -> int:
+    combined = f"{title}\n{desc}"
+    if any(k in combined for k in ("強贖", "風險", "砍單", "處置")):
+        return 0xEF4444
+    if "頸線亮燈" in combined or "🚨頸線" in combined:
+        return 0xFACC15
+    if "剛突破" in combined or "CBAS" in combined:
+        return 0x22C55E
+    return 0x38BDF8
+
+
+def send_discord_report(
+    webhook_url: str,
+    report_title: str,
+    report_md: str,
+    table_png_path: str | Path,
+    chart_png_path: str | Path,
+    report_url: str | None,
+    publisher_name: str,
+) -> None:
+    """Send rich chapter embeds (with inline section_table_*.png), final 2 PNGs, and HTML URL."""
+    if not webhook_url:
+        print("[discord] DISCORD_WEBHOOK_URL not set; skipping Discord delivery.")
+        return
+
+    chunks = _split_sections_with_tables(report_md, max_len=3500)
+    for idx, chunk in enumerate(chunks):
+        embed: dict[str, Any] = {
+            "title": chunk["title"][:256],
+            "description": chunk["description"][:4000],
+            "color": _embed_color_for_text(chunk["title"], chunk["description"]),
+        }
+        if idx == 0:
+            embed["author"] = {"name": report_title[:256]}
+
+        table_bytes: bytes | None = chunk.get("table_png")
+        if table_bytes:
+            fname = f"section_table_{idx}.png"
+            embed["image"] = {"url": f"attachment://{fname}"}
+            payload_json = json.dumps({"embeds": [embed]}, ensure_ascii=False)
+            resp = requests.post(
+                webhook_url,
+                data={"payload_json": payload_json},
+                files={"file": (fname, table_bytes, "image/png")},
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+        else:
+            resp = requests.post(
+                webhook_url,
+                json={"embeds": [embed]},
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+        resp.raise_for_status()
+        time.sleep(0.4)
+
+    # Final summary message: 2 PNG charts + interactive HTML report URL (NO .html attachment)
+    summary_lines = [f"📊 **{report_title} — 總結圖表與手機互動報告**"]
+    if report_url:
+        summary_lines.append(f"🔗 互動報告網址（{publisher_name}）：{report_url}")
+    else:
+        summary_lines.append("ℹ️ 本次互動 HTML 已保留於 GitHub Actions Artifact。")
+
+    files_payload: list[tuple[str, tuple[str, bytes, str]]] = []
+    for key_idx, p in enumerate((Path(table_png_path), Path(chart_png_path))):
+        if p.exists():
+            files_payload.append((f"files[{key_idx}]", (p.name, p.read_bytes(), "image/png")))
+
+    if files_payload:
+        resp = requests.post(
+            webhook_url,
+            data={"payload_json": json.dumps({"content": "\n".join(summary_lines)}, ensure_ascii=False)},
+            files=files_payload,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+    else:
+        resp = requests.post(
+            webhook_url,
+            json={"content": "\n".join(summary_lines)},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+    resp.raise_for_status()
+
+
+def run_weekly_pipeline(
+    watchlist_path: str | Path = DEFAULT_WATCHLIST_PATH,
+    output_dir: str | Path = ".",
+    dry_run: bool = False,
+) -> int:
+    executed_at = get_taiwan_now()
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    configure_matplotlib_chinese_font()
+
+    print(f"[{executed_at.isoformat()}] Starting TW-CB-Bot Weekly Master Pipeline...")
+    items, trade_date, _, _ = fetch_tpex_cb_market_data(
+        watchlist_path=watchlist_path, executed_at=executed_at
+    )
+    if not items:
+        raise RuntimeError(
+            "Unable to retrieve any valid CB market items from TPEx / yfinance."
+        )
+
+    historical_cases = fetch_historical_called_cases()
+    report_md, ai_model = generate_gemini_weekly_report(
+        items=items, trade_date=trade_date, historical_cases=historical_cases
+    )
+
+    ymd = trade_date.replace("-", "")
+    table_png = render_summary_table_png(items, out_dir / f"TW_CB_Table_{ymd}.png")
+    chart_png = render_dual_radar_chart_png(items, out_dir / f"TW_CB_Chart_{ymd}.png")
+    html_path = render_interactive_html(
+        title=f"台股可轉債（CB / CBAS）量化週報 — {trade_date}",
+        subtitle=f"資料日：{trade_date} ｜ 追蹤標的：{len(items)} 檔 ｜ 生成模型：{ai_model}",
+        items=items,
+        report_md=report_md,
+        table_png_path=table_png,
+        chart_png_path=chart_png,
+        out_html_path=out_dir / f"TW_CB_Weekly_Report_{ymd}.html",
+    )
+
+    report_md_path = out_dir / f"TW_CB_Weekly_Report_{ymd}.md"
+    report_md_path.write_text(report_md, encoding="utf-8")
+
+    report_url: str | None = None
+    publisher_name = "Dry-Run"
+    if not dry_run:
+        report_url, publisher_name = cb_publisher.publish_weekly_report(html_path, ymd)
+        webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+        send_discord_report(
+            webhook_url=webhook_url,
+            report_title=f"台股可轉債量化週報 ({trade_date})",
+            report_md=report_md,
+            table_png_path=table_png,
+            chart_png_path=chart_png,
+            report_url=report_url,
+            publisher_name=publisher_name,
+        )
+
+    print(
+        f"Done! trade_date={trade_date}, items={len(items)}, model={ai_model}, "
+        f"publisher={publisher_name}, url={report_url}"
+    )
+    return 0
+
+
+def main() -> int:
+    dry_run = "--dry-run" in sys.argv
+    try:
+        return run_weekly_pipeline(dry_run=dry_run)
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"Weekly pipeline error: {exc}\n{tb}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
