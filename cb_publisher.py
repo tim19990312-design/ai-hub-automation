@@ -98,7 +98,7 @@ def _ensure_gh_pages_branch(repo: str, token: str) -> bool:
 
 
 def _ensure_github_pages_enabled(repo: str, token: str) -> str | None:
-    """Ensure GitHub Pages is enabled on gh-pages branch and return base URL."""
+    """Ensure GitHub Pages is enabled on gh-pages branch and return base URL, or None if unavailable."""
     headers = _github_headers(token)
     owner, repo_name = repo.split("/", 1)
     default_base_url = f"https://{owner}.github.io/{repo_name}"
@@ -117,10 +117,18 @@ def _ensure_github_pages_enabled(repo: str, token: str) -> str | None:
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
             if create_resp.status_code in (200, 201, 204):
-                return default_base_url
-    except Exception:
-        pass
-    return default_base_url
+                html_url = str(create_resp.json().get("html_url", "")).rstrip("/") if create_resp.content else ""
+                return html_url or default_base_url
+            print(
+                f"[publisher] Cannot enable GitHub Pages (HTTP {create_resp.status_code}): "
+                f"{create_resp.text[:200]}"
+            )
+            return None
+        print(f"[publisher] GitHub Pages status check HTTP {resp.status_code}")
+        return None
+    except Exception as exc:
+        print(f"[publisher] GitHub Pages check error: {exc}")
+        return None
 
 
 def _upsert_github_file(
@@ -185,8 +193,7 @@ def publish_to_github_pages(
             )
         base_url = _ensure_github_pages_enabled(repo, token)
         if not base_url:
-            owner, repo_name = repo.split("/", 1)
-            base_url = f"https://{owner}.github.io/{repo_name}"
+            return None
 
         primary_path = target_paths[0].lstrip("/")
         if primary_path == "index.html":

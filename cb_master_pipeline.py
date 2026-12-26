@@ -52,6 +52,7 @@ HTTP_HEADERS = {
         "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Referer": "https://www.tpex.org.tw/",
 }
 
 TPEX_BASE_HEAD_URL = "https://www.tpex.org.tw/zh-tw/"
@@ -358,23 +359,34 @@ def get_tpex_reference_date() -> datetime:
     return get_taiwan_now()
 
 
+def _clean_csv_cell(val: str) -> str:
+    s = str(val or "").strip()
+    if s.startswith('="') and s.endswith('"'):
+        s = s[2:-1].strip()
+    elif s.startswith("=") and len(s) > 1:
+        s = s.lstrip("=").strip().strip('"').strip()
+    return s
+
+
 def _download_tpex_csv_rows(url: str, timeout: int = REQUEST_TIMEOUT_SECONDS) -> list[list[str]] | None:
     try:
         resp = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
         if resp.status_code != 200 or not resp.content:
+            print(f"[tpex] HTTP {resp.status_code} for {url}")
             return None
         text = resp.content.decode("cp950", errors="replace")
-        # Detect HTML error page disguised as 200
         if "<html" in text[:300].lower():
+            print(f"[tpex] HTML response for {url}")
             return None
-        rows = list(csv.reader(io.StringIO(text)))
+        rows = [[_clean_csv_cell(c) for c in row] for row in csv.reader(io.StringIO(text))]
         return rows if len(rows) >= 3 else None
-    except Exception:
+    except Exception as exc:
+        print(f"[tpex] Request error for {url}: {exc}")
         return None
 
 
 def _find_header_index(rows: list[list[str]], required_keywords: tuple[str, ...]) -> int | None:
-    for idx, row in enumerate(rows[:12]):
+    for idx, row in enumerate(rows[:15]):
         joined = ",".join(c.strip() for c in row)
         if all(kw in joined for kw in required_keywords):
             return idx
@@ -413,18 +425,18 @@ def parse_tpex_daily_quotes_csv(rows: list[list[str]], trade_date: str) -> dict[
     for row in rows[hdr_idx + 1 :]:
         if len(row) <= idx_code:
             continue
-        cb_id = row[idx_code].strip()
+        cb_id = _clean_csv_cell(row[idx_code])
         if not re.match(r"^[0-9A-Za-z]{4,6}$", cb_id):
             continue
-        name = row[idx_name].strip() if idx_name is not None and idx_name < len(row) else cb_id
-        close_val = parse_float(row[idx_close]) if idx_close is not None and idx_close < len(row) else None
-        ref_val = parse_float(row[idx_ref]) if idx_ref is not None and idx_ref < len(row) else None
+        name = _clean_csv_cell(row[idx_name]) if idx_name is not None and idx_name < len(row) else cb_id
+        close_val = parse_float(_clean_csv_cell(row[idx_close])) if idx_close is not None and idx_close < len(row) else None
+        ref_val = parse_float(_clean_csv_cell(row[idx_ref])) if idx_ref is not None and idx_ref < len(row) else None
         effective_price = close_val if (close_val is not None and close_val > 0) else ref_val
         if effective_price is None or effective_price <= 0:
             continue
 
-        vol_gen = parse_float(row[idx_vol_gen]) if idx_vol_gen is not None and idx_vol_gen < len(row) else 0.0
-        vol_neg = parse_float(row[idx_vol_neg]) if idx_vol_neg is not None and idx_vol_neg < len(row) else 0.0
+        vol_gen = parse_float(_clean_csv_cell(row[idx_vol_gen])) if idx_vol_gen is not None and idx_vol_gen < len(row) else 0.0
+        vol_neg = parse_float(_clean_csv_cell(row[idx_vol_neg])) if idx_vol_neg is not None and idx_vol_neg < len(row) else 0.0
         total_vol = (vol_gen or 0.0) + (vol_neg or 0.0)
 
         quotes[cb_id] = TPExDailyQuote(
@@ -471,41 +483,41 @@ def parse_tpex_dashboard_csv(rows: list[list[str]]) -> dict[str, TPExDashboardIn
     for row in rows[hdr_idx + 1 :]:
         if len(row) <= max(idx_code, idx_conv):
             continue
-        cb_id = row[idx_code].strip()
+        cb_id = _clean_csv_cell(row[idx_code])
         if not re.match(r"^[0-9A-Za-z]{4,6}$", cb_id):
             continue
-        conv_price = parse_float(row[idx_conv])
+        conv_price = parse_float(_clean_csv_cell(row[idx_conv]))
         if conv_price is None or conv_price <= 0:
             continue
 
-        cb_name = row[idx_name].strip() if idx_name is not None and idx_name < len(row) else cb_id
+        cb_name = _clean_csv_cell(row[idx_name]) if idx_name is not None and idx_name < len(row) else cb_id
         stock_id = (
-            row[idx_stock].strip()
-            if idx_stock is not None and idx_stock < len(row) and row[idx_stock].strip()
+            _clean_csv_cell(row[idx_stock])
+            if idx_stock is not None and idx_stock < len(row) and _clean_csv_cell(row[idx_stock])
             else cb_id[:4]
         )
         due_date = (
-            parse_roc_or_iso_date(row[idx_due])
+            parse_roc_or_iso_date(_clean_csv_cell(row[idx_due]))
             if idx_due is not None and idx_due < len(row)
             else ""
         )
         call_start = (
-            parse_roc_or_iso_date(row[idx_call])
+            parse_roc_or_iso_date(_clean_csv_cell(row[idx_call]))
             if idx_call is not None and idx_call < len(row)
             else ""
         )
         delist_date = (
-            parse_roc_or_iso_date(row[idx_delist])
+            parse_roc_or_iso_date(_clean_csv_cell(row[idx_delist]))
             if idx_delist is not None and idx_delist < len(row)
             else ""
         )
         out_pct = (
-            parse_float(row[idx_out_pct])
+            parse_float(_clean_csv_cell(row[idx_out_pct]))
             if idx_out_pct is not None and idx_out_pct < len(row)
             else None
         )
         ref_stock = (
-            parse_float(row[idx_ref_stock])
+            parse_float(_clean_csv_cell(row[idx_ref_stock]))
             if idx_ref_stock is not None and idx_ref_stock < len(row)
             else None
         )
@@ -527,13 +539,13 @@ def parse_tpex_dashboard_csv(rows: list[list[str]]) -> dict[str, TPExDashboardIn
 def fetch_tpex_trading_day_csvs(
     ref_date: datetime | None = None,
 ) -> tuple[dict[str, TPExDailyQuote], dict[str, TPExDashboardInfo], str]:
-    """Search backwards up to 8 calendar days (skipping Sat/Sun) for latest TPEx CB CSVs."""
+    """Search backwards up to 10 calendar days (skipping Sat/Sun) for latest TPEx CB CSVs."""
     base_dt = ref_date or get_tpex_reference_date()
     daily_quotes: dict[str, TPExDailyQuote] = {}
     dashboard: dict[str, TPExDashboardInfo] = {}
     found_date = ""
 
-    for offset in range(0, 9):
+    for offset in range(0, 11):
         candidate = base_dt - timedelta(days=offset)
         if candidate.weekday() >= 5:
             continue
@@ -550,6 +562,7 @@ def fetch_tpex_trading_day_csvs(
                     if parsed:
                         daily_quotes = parsed
                         found_date = iso_date
+                        print(f"[tpex] Loaded {len(parsed)} daily CB quotes from {iso_date}")
                         break
 
         if not dashboard:
@@ -562,6 +575,7 @@ def fetch_tpex_trading_day_csvs(
                     dashboard = parsed_dash
                     if not found_date:
                         found_date = iso_date
+                    print(f"[tpex] Loaded {len(parsed_dash)} dashboard CB records from {iso_date}")
 
         if daily_quotes and dashboard:
             break
@@ -1045,28 +1059,66 @@ def fetch_tpex_cb_market_data(
     return results, trade_date or now_dt.strftime("%Y-%m-%d"), daily_quotes, dashboard
 
 
-def select_best_gemini_model(client: Any) -> str | None:
-    """Dynamically pick highest-priority Gemini/Gemma model excluding deprecated/non-text models."""
+def select_candidate_gemini_models(client: Any) -> list[str]:
+    """Dynamically build ranked list of generateContent-capable Gemini/Gemma models."""
+    extra_skip = GEMINI_SKIP_TOKENS + ("robotics", "live", "computer-use", "deep-research")
+    preferred_hits: list[str] = []
+    other_gemini3: list[str] = []
+    other_valid: list[str] = []
+    fallback_25: list[str] = []
+
     try:
-        available_names: list[str] = []
         for m in client.models.list():
             name = str(getattr(m, "name", "") or "").replace("models/", "")
             if not name:
                 continue
-            low = name.lower()
-            if any(skip in low for skip in GEMINI_SKIP_TOKENS):
+            actions = getattr(m, "supported_actions", None)
+            if actions and "generateContent" not in actions:
                 continue
-            if "gemini" in low or "gemma" in low:
-                available_names.append(name)
 
-        for preferred in GEMINI_PREFERRED_MODELS:
-            for avail in available_names:
-                if avail == preferred or avail.startswith(preferred):
-                    return avail
+            low = name.lower()
+            if "2.5-flash" in low and not any(t in low for t in ("embed", "image", "tts", "audio", "live")):
+                fallback_25.append(name)
 
-        return available_names[0] if available_names else None
-    except Exception:
-        return None
+            if any(skip in low for skip in extra_skip):
+                continue
+            if "gemini" not in low and "gemma" not in low:
+                continue
+
+            matched_pref = False
+            for pref in GEMINI_PREFERRED_MODELS:
+                if name == pref or name.startswith(pref):
+                    preferred_hits.append(name)
+                    matched_pref = True
+                    break
+            if matched_pref:
+                continue
+
+            if "gemini-3" in low:
+                other_gemini3.append(name)
+            else:
+                other_valid.append(name)
+    except Exception as exc:
+        print(f"[gemini] models.list() failed: {exc}")
+
+    # Preserve GEMINI_PREFERRED_MODELS ordering for preferred_hits
+    ordered_pref: list[str] = []
+    for pref in GEMINI_PREFERRED_MODELS:
+        for hit in preferred_hits:
+            if (hit == pref or hit.startswith(pref)) and hit not in ordered_pref:
+                ordered_pref.append(hit)
+
+    ranked: list[str] = []
+    for candidate in ordered_pref + sorted(other_gemini3) + other_valid + fallback_25:
+        if candidate not in ranked:
+            ranked.append(candidate)
+    return ranked
+
+
+def select_best_gemini_model(client: Any) -> str | None:
+    """Dynamically pick highest-priority Gemini/Gemma model excluding deprecated/non-text models."""
+    candidates = select_candidate_gemini_models(client)
+    return candidates[0] if candidates else None
 
 
 def _build_quant_markdown_table(items: list[CBAnalytics]) -> str:
@@ -1239,13 +1291,21 @@ def generate_gemini_weekly_report(
 
     try:
         client = genai.Client(api_key=api_key)
-        model_name = select_best_gemini_model(client) or "gemini-3.5-flash"
-        response = client.models.generate_content(model=model_name, contents=prompt)
-        text = str(getattr(response, "text", "") or "").strip()
-        if text:
-            return text, model_name
+        candidates = select_candidate_gemini_models(client)
+        if not candidates:
+            candidates = ["gemini-3.5-flash", "gemini-2.5-flash"]
+        print(f"[gemini] Candidate models: {candidates[:6]}")
+        for model_name in candidates[:4]:
+            try:
+                response = client.models.generate_content(model=model_name, contents=prompt)
+                text = str(getattr(response, "text", "") or "").strip()
+                if text:
+                    print(f"[gemini] Generated report with model: {model_name}")
+                    return text, model_name
+            except Exception as model_exc:
+                print(f"[gemini] Model '{model_name}' failed: {model_exc}")
     except Exception as exc:
-        print(f"[gemini] Generation failed ({exc}); using rule-based fallback.")
+        print(f"[gemini] Client init failed ({exc}); using rule-based fallback.")
 
     return _generate_fallback_weekly_report(items, trade_date, historical_cases), "Rule-Based Fallback"
 

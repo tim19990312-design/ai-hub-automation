@@ -161,7 +161,7 @@ class TestTPExParsersAndQuantMath(unittest.TestCase):
         daily_rows = [
             ["轉換公司債每日行情表"],
             ["債券代號", "債券簡稱", "收盤", "參考價", "一般交易成交張數", "議價交易成交張數"],
-            ["62746", "台燿六", "118.50", "116.00", "250", "30"],
+            ['="62746"', "台燿六", "118.50", "116.00", "250", "30"],
             ["37024", "大聯大四", "--", "103.20", "0", "0"],
         ]
         parsed_daily = master.parse_tpex_daily_quotes_csv(daily_rows, "2026-12-25")
@@ -298,6 +298,23 @@ class TestGeminiSelectorSingleMatchAndPublisher(unittest.TestCase):
         self.assertEqual(url, "https://tim19990312-design.github.io/ai-hub-automation/")
         self.assertEqual(name, "GitHub Pages")
         self.assertEqual(mock_upsert.call_count, 2)
+
+        with (
+            patch.dict(
+                os.environ,
+                {"GITHUB_TOKEN": "tok", "GITHUB_REPO": "tim19990312-design/ai-hub-automation"},
+                clear=True,
+            ),
+            patch.object(cb_publisher, "_ensure_gh_pages_branch", return_value=True),
+            patch.object(cb_publisher, "_upsert_github_file", return_value=True),
+            patch.object(cb_publisher, "_ensure_github_pages_enabled", return_value=None),
+            patch.object(cb_publisher, "_upload_catbox", return_value="https://files.catbox.moe/test.html"),
+        ):
+            url2, name2 = cb_publisher.publish_html_with_fallback(
+                "<html></html>", "weekly.html", ["index.html"]
+            )
+        self.assertEqual(url2, "https://files.catbox.moe/test.html")
+        self.assertEqual(name2, "Catbox")
 
 
 if __name__ == "__main__":
