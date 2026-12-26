@@ -157,6 +157,24 @@ class TPExDashboardInfo:
 
 
 @dataclass
+class WarrantCandidate:
+    warrant_id: str
+    warrant_name: str
+    underlying_id: str
+    issuer: str
+    market: str
+    close_price: float | None
+    volume_lots: float
+    strike_price: float | None
+    exercise_ratio: float | None
+    due_date: str
+    days_to_maturity: int | None
+    moneyness_pct: float | None
+    est_leverage: float | None
+    liquidity_note: str = ""
+
+
+@dataclass
 class CBAnalytics:
     cb_id: str
     cb_name: str
@@ -192,6 +210,17 @@ class CBAnalytics:
     days_above_130: int
     call_risk_status: str
     momentum_score: float
+    stock_prev_high: float | None = None
+    stock_prev_high_date: str = ""
+    stock_pullback_pct: float | None = None
+    stock_vs_prev_high_pct: float | None = None
+    stock_just_broke_prev_high: bool = False
+    cb_prev_high: float | None = None
+    cb_prev_high_date: str = ""
+    cb_vs_prev_high_pct: float | None = None
+    cb_not_broken_prev_high: bool = False
+    warrant_opportunity_signal: str = "—"
+    recommended_warrants: list[WarrantCandidate] = field(default_factory=list)
     mops_summary: list[str] = field(default_factory=list)
     news_items: list[dict[str, str]] = field(default_factory=list)
     bad_news_hits: list[str] = field(default_factory=list)
@@ -615,6 +644,34 @@ def _fetch_yf_history(symbol: str, period: str = "3mo") -> pd.DataFrame | None:
         return None
 
 
+def _series_to_float_list(series: Any) -> list[float]:
+    n = len(series)
+    out: list[float] = []
+    for i in range(n):
+        v = parse_float(series.iloc[i])
+        if v is not None and v > 0:
+            out.append(v)
+    return out
+
+
+def _extract_dates_list(hist: Any, length: int) -> list[str]:
+    idx = getattr(hist, "index", None)
+    if idx is None:
+        return [""] * length
+    dates: list[str] = []
+    try:
+        for item in idx:
+            if hasattr(item, "strftime"):
+                dates.append(item.strftime("%Y-%m-%d"))
+            else:
+                dates.append(str(item)[:10])
+    except Exception:
+        return [""] * length
+    if len(dates) < length:
+        dates.extend([""] * (length - len(dates)))
+    return dates[:length]
+
+
 def fetch_yfinance_cb_price(cb_id: str) -> float | None:
     """Secondary CB close lookup via Yahoo Finance ({cb_id}.TWO / .TW, period=1mo)."""
     for suffix in (".TWO", ".TW"):
@@ -626,25 +683,41 @@ def fetch_yfinance_cb_price(cb_id: str) -> float | None:
     return None
 
 
+def fetch_cb_history_yfinance(cb_id: str) -> tuple[list[float], list[str]]:
+    """Fetch 6-month daily CB closes & dates via yfinance for prior-high comparison."""
+    for suffix in (".TWO", ".TW"):
+        hist = _fetch_yf_history(f"{cb_id}{suffix}", period="6mo")
+        if hist is None or hist.empty:
+            hist = _fetch_yf_history(f"{cb_id}{suffix}", period="3mo")
+        if hist is not None and len(hist) >= 10:
+            closes = _series_to_float_list(hist["Close"].astype(float))
+            dates = _extract_dates_list(hist, len(closes))
+            if closes:
+                return closes, dates
+    return [], []
+
+
 def fetch_stock_metrics_yfinance(
     stock_id: str,
     conv_price: float,
     fallback_ref_price: float | None = None,
-) -> tuple[float | None, float | None, float, int, str]:
-    """Fetch underlying stock daily K via yfinance (3mo, >=15 bars) and compute MA20/vol_ratio/130% days.
+) -> tuple[float | None, float | None, float, int, str, list[float], list[str]]:
+    """Fetch underlying stock daily K via yfinance (6mo/3mo, >=15 bars) and compute metrics.
 
-    Returns (stock_price, ma20, vol_ratio, days_above_130, source).
+    Returns (stock_price, ma20, vol_ratio, days_above_130, source, closes_list, dates_list).
     """
     code = str(stock_id or "").strip()
     if not code:
-        return None, None, 1.0, 0, "無母股代號"
+        return None, None, 1.0, 0, "無母股代號", [], []
 
     suffix_order = (".TWO", ".TW") if code in KNOWN_TWO_STOCKS else (".TW", ".TWO")
     call_threshold = conv_price * 1.30 if conv_price > 0 else None
 
     for suffix in suffix_order:
         symbol = f"{code}{suffix}"
-        hist = _fetch_yf_history(symbol, period="3mo")
+        hist = _fetch_yf_history(symbol, period="6mo")
+        if hist is None or len(hist) < 15:
+            hist = _fetch_yf_history(symbol, period="3mo")
         if hist is None or len(hist) < 15:
             continue
 
@@ -669,13 +742,431 @@ def fetch_stock_metrics_yfinance(
             recent_30 = closes.tail(30)
             days_above_130 = int((recent_30 >= call_threshold).sum())
 
-        return latest_price, ma20, vol_ratio, days_above_130, f"yfinance ({symbol})"
+        close_list = _series_to_float_list(closes)
+        date_list = _extract_dates_list(hist, len(close_list))
+        return latest_price, ma20, vol_ratio, days_above_130, f"yfinance ({symbol})", close_list, date_list
 
     if fallback_ref_price is not None and fallback_ref_price > 0:
         days_130 = 1 if (call_threshold and fallback_ref_price >= call_threshold) else 0
-        return fallback_ref_price, None, 1.0, days_130, "TPEx 參考股價"
+        return fallback_ref_price, None, 1.0, days_130, "TPEx 參考股價", [], []
 
-    return None, None, 1.0, 0, "無法取得現股報價"
+    return None, None, 1.0, 0, "無法取得現股報價", [], []
+
+
+def detect_prior_high_with_pullback(
+    closes: list[float],
+    dates: list[str] | None = None,
+    min_pullback_pct: float = 10.0,
+) -> tuple[float | None, str, float | None]:
+    """Find the most recent local peak that subsequently experienced >= min_pullback_pct pullback.
+
+    Returns (prev_high_price, prev_high_date, max_pullback_pct_negative).
+    """
+    n = len(closes)
+    if n < 8:
+        return None, "", None
+
+    date_seq = dates if (dates and len(dates) == n) else [""] * n
+    best_idx: int | None = None
+    best_peak: float | None = None
+    best_pullback: float | None = None
+
+    # Scan candidate peaks up to n-3 so there is room for pullback and recovery/breakout
+    for i in range(0, n - 2):
+        peak = closes[i]
+        if peak <= 0:
+            continue
+        win_start = max(0, i - 4)
+        win_end = min(n - 1, i + 5)
+        if peak < max(closes[win_start:win_end]):
+            continue
+
+        # Minimum trough occurring after this peak and before today
+        subsequent = closes[i + 1 : n - 1]
+        if not subsequent:
+            continue
+        trough = min(subsequent)
+        pullback_pct = ((peak - trough) / peak) * 100.0
+        if pullback_pct >= min_pullback_pct:
+            best_idx = i
+            best_peak = peak
+            best_pullback = -round(pullback_pct, 2)
+
+    if best_idx is None or best_peak is None:
+        return None, "", None
+    return best_peak, date_seq[best_idx], best_pullback
+
+
+def evaluate_breakout_and_cb_lag(
+    stock_price: float,
+    stock_closes: list[float],
+    stock_dates: list[str],
+    cb_price: float,
+    cb_closes: list[float],
+    cb_dates: list[str],
+) -> dict[str, Any]:
+    """Evaluate: stock just broke prior high (>=10% pullback) while CB has NOT broken prior high."""
+    s_closes = list(stock_closes)
+    if s_closes and abs(s_closes[-1] - stock_price) > 1e-6:
+        s_closes[-1] = stock_price
+
+    s_high, s_high_date, s_pullback = detect_prior_high_with_pullback(
+        s_closes, stock_dates, min_pullback_pct=10.0
+    )
+
+    s_vs_high_pct: float | None = None
+    s_just_broke = False
+    if s_high and s_high > 0:
+        s_vs_high_pct = ((stock_price - s_high) / s_high) * 100.0
+        recent_below = any(c <= s_high for c in s_closes[max(0, len(s_closes) - 6) : -1])
+        if 0.0 < s_vs_high_pct <= 8.0 and (recent_below or len(s_closes) < 6):
+            s_just_broke = True
+
+    c_closes = list(cb_closes)
+    if c_closes and cb_price > 0:
+        c_closes[-1] = cb_price
+
+    c_high, c_high_date, _ = detect_prior_high_with_pullback(
+        c_closes, cb_dates, min_pullback_pct=10.0
+    )
+    if c_high is None and len(c_closes) >= 10:
+        # CBs have a 100-par bond floor so pullbacks are shallower than underlying stocks; fall back to >=3% pullback
+        c_high, c_high_date, _ = detect_prior_high_with_pullback(
+            c_closes, cb_dates, min_pullback_pct=3.0
+        )
+
+    c_vs_high_pct: float | None = None
+    c_not_broken = False
+    if c_high and c_high > 0 and cb_price > 0:
+        c_vs_high_pct = ((cb_price - c_high) / c_high) * 100.0
+        c_not_broken = cb_price < c_high
+
+    if s_just_broke and c_not_broken:
+        signal = "⚡母股破前高・CB未過(建議權證)"
+    elif s_just_broke and (c_high is not None and not c_not_broken):
+        signal = "▲母股破前高(CB已同步)"
+    elif s_just_broke:
+        signal = "▲母股破前高(CB前高資料缺)"
+    elif s_vs_high_pct is not None and -3.0 <= s_vs_high_pct <= 0.0 and c_not_broken:
+        signal = "👀母股逼近前高(CB未過)"
+    else:
+        signal = "—"
+
+    return {
+        "stock_prev_high": s_high,
+        "stock_prev_high_date": s_high_date,
+        "stock_pullback_pct": s_pullback,
+        "stock_vs_prev_high_pct": s_vs_high_pct,
+        "stock_just_broke_prev_high": s_just_broke,
+        "cb_prev_high": c_high,
+        "cb_prev_high_date": c_high_date,
+        "cb_vs_prev_high_pct": c_vs_high_pct,
+        "cb_not_broken_prev_high": c_not_broken,
+        "warrant_opportunity_signal": signal,
+    }
+
+
+_WARRANT_MARKET_CACHE: dict[str, list[dict[str, Any]]] = {}
+
+
+def _fetch_twse_rwd_warrants() -> list[dict[str, Any]]:
+    """Fetch TWSE daily warrant summary from official RWD endpoint."""
+    rows_out: list[dict[str, Any]] = []
+    try:
+        resp = requests.get(
+            "https://www.twse.com.tw/rwd/zh/warrant/stock",
+            params={"response": "json"},
+            headers=HTTP_HEADERS,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+        fields = payload.get("fields") or []
+        data = payload.get("data") or []
+        if not fields or not data:
+            return []
+        for row in data:
+            if not isinstance(row, list) or len(row) != len(fields):
+                continue
+            item = {str(fields[i]).strip(): str(row[i]).strip() for i in range(len(fields))}
+            item["_market"] = "TWSE"
+            rows_out.append(item)
+    except Exception as exc:
+        print(f"[warrant] TWSE RWD warrant fetch failed: {exc}")
+    return rows_out
+
+
+def _fetch_twse_openapi_warrants() -> list[dict[str, Any]]:
+    """Fetch TWSE warrant OpenAPI (t187ap42_L + basic info discovered via swagger)."""
+    rows_out: list[dict[str, Any]] = []
+    vol_map: dict[str, float] = {}
+    try:
+        r_vol = requests.get(
+            "https://openapi.twse.com.tw/v1/opendata/t187ap42_L",
+            headers=HTTP_HEADERS,
+            timeout=15,
+        )
+        if r_vol.status_code == 200 and isinstance(r_vol.json(), list):
+            for rec in r_vol.json():
+                wcode = str(rec.get("權證代號") or "").strip()
+                qty = parse_float(rec.get("成交數量")) or 0.0
+                if wcode:
+                    # t187ap42_L reports shares; convert to 1000-share lots if >=1000
+                    vol_map[wcode] = qty / 1000.0 if qty >= 1000 else qty
+    except Exception:
+        pass
+
+    try:
+        sw = requests.get(
+            "https://openapi.twse.com.tw/v1/swagger.json",
+            headers=HTTP_HEADERS,
+            timeout=12,
+        )
+        if sw.status_code == 200:
+            paths = sw.json().get("paths", {})
+            for p_path, p_obj in paths.items():
+                summary = str((p_obj.get("get") or {}).get("summary", ""))
+                if "權證" in summary and ("基本" in summary or "收盤" in summary or "彙總" in summary):
+                    if "t187ap36_L" in p_path:
+                        continue
+                    r_w = requests.get(
+                        f"https://openapi.twse.com.tw/v1{p_path}",
+                        headers=HTTP_HEADERS,
+                        timeout=15,
+                    )
+                    if r_w.status_code == 200 and isinstance(r_w.json(), list):
+                        for rec in r_w.json():
+                            if isinstance(rec, dict):
+                                wcode = str(
+                                    rec.get("權證代號") or rec.get("代號") or ""
+                                ).strip()
+                                if wcode and wcode in vol_map and "成交張數" not in rec:
+                                    rec["成交張數"] = vol_map[wcode]
+                                rec["_market"] = "TWSE"
+                                rows_out.append(rec)
+                        if rows_out:
+                            break
+    except Exception as exc:
+        print(f"[warrant] TWSE OpenAPI warrant discovery failed: {exc}")
+    return rows_out
+
+
+def _fetch_tpex_openapi_warrants() -> list[dict[str, Any]]:
+    """Auto-discover and fetch TPEx OTC warrant basic + daily close quotes from OpenAPI."""
+    rows_out: list[dict[str, Any]] = []
+    try:
+        sw = requests.get(
+            "https://www.tpex.org.tw/openapi/swagger.json",
+            headers=HTTP_HEADERS,
+            timeout=12,
+        )
+        if sw.status_code != 200:
+            return []
+        paths = sw.json().get("paths", {})
+        basic_paths: list[str] = []
+        quote_paths: list[str] = []
+        for p_path, p_obj in paths.items():
+            summary = str((p_obj.get("get") or {}).get("summary", ""))
+            low_p = p_path.lower()
+            if "權證" in summary or "warrant" in low_p:
+                if "收盤" in summary or "quote" in low_p or "daily" in low_p:
+                    quote_paths.append(p_path)
+                elif "基本" in summary or "basic" in low_p:
+                    basic_paths.append(p_path)
+
+        quote_map: dict[str, dict[str, Any]] = {}
+        for qp in quote_paths[:2]:
+            try:
+                rq = requests.get(
+                    f"https://www.tpex.org.tw/openapi{qp}" if qp.startswith("/v1") else f"https://www.tpex.org.tw/openapi/v1{qp}",
+                    headers=HTTP_HEADERS,
+                    timeout=15,
+                )
+                if rq.status_code == 200 and isinstance(rq.json(), list):
+                    for rec in rq.json():
+                        if not isinstance(rec, dict):
+                            continue
+                        wcode = str(
+                            rec.get("WarrantCode") or rec.get("SecuritiesCompanyCode") or rec.get("代號") or rec.get("權證代號") or ""
+                        ).strip()
+                        if wcode:
+                            quote_map[wcode] = rec
+                    if quote_map:
+                        break
+            except Exception:
+                continue
+
+        for bp in basic_paths[:2]:
+            try:
+                rb = requests.get(
+                    f"https://www.tpex.org.tw/openapi{bp}" if bp.startswith("/v1") else f"https://www.tpex.org.tw/openapi/v1{bp}",
+                    headers=HTTP_HEADERS,
+                    timeout=15,
+                )
+                if rb.status_code == 200 and isinstance(rb.json(), list):
+                    for rec in rb.json():
+                        if not isinstance(rec, dict):
+                            continue
+                        wcode = str(
+                            rec.get("WarrantCode") or rec.get("Code") or rec.get("代號") or rec.get("權證代號") or ""
+                        ).strip()
+                        merged = dict(rec)
+                        if wcode in quote_map:
+                            merged.update(quote_map[wcode])
+                        merged["_market"] = "TPEx"
+                        rows_out.append(merged)
+                    if rows_out:
+                        break
+            except Exception:
+                continue
+
+        if not rows_out and quote_map:
+            for rec in quote_map.values():
+                rec["_market"] = "TPEx"
+                rows_out.append(rec)
+    except Exception as exc:
+        print(f"[warrant] TPEx OpenAPI warrant fetch failed: {exc}")
+    return rows_out
+
+
+def _get_all_market_warrants() -> list[dict[str, Any]]:
+    if "all" in _WARRANT_MARKET_CACHE:
+        return _WARRANT_MARKET_CACHE["all"]
+
+    combined: list[dict[str, Any]] = []
+    twse_rwd = _fetch_twse_rwd_warrants()
+    if twse_rwd:
+        combined.extend(twse_rwd)
+    else:
+        combined.extend(_fetch_twse_openapi_warrants())
+
+    combined.extend(_fetch_tpex_openapi_warrants())
+    _WARRANT_MARKET_CACHE["all"] = combined
+    print(f"[warrant] Loaded {len(combined)} market warrant records.")
+    return combined
+
+
+def _pick_field(rec: dict[str, Any], candidates: tuple[str, ...]) -> str:
+    for cand in candidates:
+        for k, v in rec.items():
+            if cand in str(k).replace(" ", ""):
+                s = str(v or "").strip()
+                if s:
+                    return s
+    return ""
+
+
+def filter_short_term_liquid_warrants(
+    stock_id: str,
+    stock_price: float,
+    executed_at: datetime,
+    market_records: list[dict[str, Any]] | None = None,
+    max_results: int = 5,
+) -> list[WarrantCandidate]:
+    """Screen real call warrants suitable for 1-3 day swing holding with good liquidity."""
+    if not stock_id or stock_price <= 0:
+        return []
+
+    records = market_records if market_records is not None else _get_all_market_warrants()
+    if not records:
+        return []
+
+    scored: list[tuple[float, WarrantCandidate]] = []
+    for rec in records:
+        underlying = _pick_field(rec, ("標的代號", "標的股票代號", "UnderlyingCode", "StockCode"))
+        if underlying != stock_id:
+            continue
+
+        w_id = _pick_field(rec, ("權證代號", "WarrantCode", "SecuritiesCompanyCode", "代號"))
+        w_name = _pick_field(rec, ("權證簡稱", "權證名稱", "WarrantName", "CompanyName", "名稱"))
+        if not w_id:
+            continue
+
+        w_type = _pick_field(rec, ("權證類型", "類型", "認購/認售", "WarrantType", "Type"))
+        if any(bad in (w_name + w_type) for bad in ("售", "Put", "put", "熊")):
+            continue
+
+        close_price = parse_float(_pick_field(rec, ("收盤價", "收盤", "成交價", "Close", "參考價")))
+        vol_raw = parse_float(_pick_field(rec, ("成交張數", "成交量", "TradingVolume", "TradingShares", "成交股數")))
+        if vol_raw is None:
+            vol_lots = 0.0
+        elif "股" in "".join(rec.keys()) and vol_raw >= 1000:
+            vol_lots = vol_raw / 1000.0
+        else:
+            vol_lots = vol_raw
+
+        strike = parse_float(_pick_field(rec, ("最新履約價", "履約價", "StrikePrice", "Strike")))
+        ratio = parse_float(_pick_field(rec, ("最新行使比例", "行使比例", "ExerciseRatio", "Ratio")))
+        due_raw = _pick_field(rec, ("最後交易日", "到期日", "MaturityDate", "ExpiryDate"))
+        due_iso = parse_roc_or_iso_date(due_raw)
+        issuer = _pick_field(rec, ("發行人", "Issuer")) or (w_name[:2] if len(w_name) >= 2 else "")
+        market = str(rec.get("_market") or "TWSE")
+
+        days_left: int | None = None
+        if due_iso and len(due_iso) >= 10:
+            try:
+                due_dt = datetime.strptime(due_iso[:10], "%Y-%m-%d").date()
+                days_left = (due_dt - executed_at.date()).days
+            except ValueError:
+                days_left = None
+
+        # Short-term (1-3 days) & liquidity filter
+        if days_left is not None and days_left < 45:
+            continue
+        if close_price is not None and not (0.30 <= close_price <= 5.50):
+            continue
+        if vol_lots < 50:
+            continue
+
+        moneyness_pct: float | None = None
+        if strike and strike > 0:
+            moneyness_pct = ((stock_price - strike) / strike) * 100.0
+            if not (-15.0 <= moneyness_pct <= 12.0):
+                continue
+
+        est_leverage: float | None = None
+        if close_price and close_price > 0 and ratio and ratio > 0:
+            m_pct = moneyness_pct if moneyness_pct is not None else 0.0
+            approx_delta = clamp(0.50 + m_pct / 40.0, 0.20, 0.85)
+            est_leverage = (stock_price * ratio / close_price) * approx_delta
+
+        liq_note = "高流動性" if vol_lots >= 200 else "流動性佳"
+        if days_left is not None:
+            liq_note += f" / 剩{days_left}天"
+
+        score = min(vol_lots, 3000.0) / 30.0
+        if moneyness_pct is not None:
+            score += max(0.0, 25.0 - abs(moneyness_pct + 2.0))
+        if days_left is not None:
+            score += 15.0 if 60 <= days_left <= 150 else 5.0
+        if close_price is not None and 0.50 <= close_price <= 2.50:
+            score += 10.0
+
+        scored.append(
+            (
+                score,
+                WarrantCandidate(
+                    warrant_id=w_id,
+                    warrant_name=w_name or w_id,
+                    underlying_id=stock_id,
+                    issuer=issuer,
+                    market=market,
+                    close_price=close_price,
+                    volume_lots=vol_lots,
+                    strike_price=strike,
+                    exercise_ratio=ratio,
+                    due_date=due_iso,
+                    days_to_maturity=days_left,
+                    moneyness_pct=moneyness_pct,
+                    est_leverage=est_leverage,
+                    liquidity_note=liq_note,
+                ),
+            )
+        )
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [cand for _, cand in scored[:max_results]]
 
 
 def fetch_mops_announcements(stock_id: str, executed_at: datetime) -> list[str]:
@@ -868,13 +1359,23 @@ def build_cb_analytics(
     if cb_price <= 0 or conv_price <= 0:
         return None
 
-    stock_price, ma20, vol_ratio, days_above_130, stock_source = fetch_stock_metrics_yfinance(
+    stock_price, ma20, vol_ratio, days_above_130, stock_source, stock_closes, stock_dates = fetch_stock_metrics_yfinance(
         stock_id=stock_id,
         conv_price=conv_price,
         fallback_ref_price=ref_stock_price,
     )
     if stock_price is None or stock_price <= 0:
         return None
+
+    cb_closes, cb_dates = fetch_cb_history_yfinance(cb_id)
+    breakout_info = evaluate_breakout_and_cb_lag(
+        stock_price=stock_price,
+        stock_closes=stock_closes,
+        stock_dates=stock_dates,
+        cb_price=cb_price,
+        cb_closes=cb_closes,
+        cb_dates=cb_dates,
+    )
 
     parity = (100.0 / conv_price) * stock_price
     premium_rate = ((cb_price - parity) / parity) * 100.0 if parity > 0 else 0.0
@@ -906,6 +1407,11 @@ def build_cb_analytics(
         neck_bonus = 12.0
     else:
         neck_bonus = 0.0
+    warrant_bonus = (
+        10.0
+        if "建議權證" in breakout_info["warrant_opportunity_signal"]
+        else (4.0 if "逼近前高" in breakout_info["warrant_opportunity_signal"] else 0.0)
+    )
 
     momentum_score = (
         (25.0 - clamp(premium_rate, -15.0, 40.0)) * 0.8
@@ -913,9 +1419,21 @@ def build_cb_analytics(
         + min(cb_volume, 1000.0) / 40.0
         + ma20_bonus
         + neck_bonus
+        + warrant_bonus
     )
 
     clean_stock_name = re.sub(r"[一二三四五六七八九十甲乙丙丁\d]+$", "", cb_name).strip() or cb_name
+    recommended_warrants: list[WarrantCandidate] = []
+    if fetch_external_stories and (
+        breakout_info["stock_just_broke_prev_high"]
+        or "逼近前高" in breakout_info["warrant_opportunity_signal"]
+    ):
+        recommended_warrants = filter_short_term_liquid_warrants(
+            stock_id=stock_id,
+            stock_price=stock_price,
+            executed_at=executed_at,
+        )
+
     mops_summary: list[str] = []
     news_items: list[dict[str, str]] = []
     bad_news_hits: list[str] = []
@@ -958,6 +1476,17 @@ def build_cb_analytics(
         days_above_130=days_above_130,
         call_risk_status=call_risk_status,
         momentum_score=momentum_score,
+        stock_prev_high=breakout_info["stock_prev_high"],
+        stock_prev_high_date=breakout_info["stock_prev_high_date"],
+        stock_pullback_pct=breakout_info["stock_pullback_pct"],
+        stock_vs_prev_high_pct=breakout_info["stock_vs_prev_high_pct"],
+        stock_just_broke_prev_high=breakout_info["stock_just_broke_prev_high"],
+        cb_prev_high=breakout_info["cb_prev_high"],
+        cb_prev_high_date=breakout_info["cb_prev_high_date"],
+        cb_vs_prev_high_pct=breakout_info["cb_vs_prev_high_pct"],
+        cb_not_broken_prev_high=breakout_info["cb_not_broken_prev_high"],
+        warrant_opportunity_signal=breakout_info["warrant_opportunity_signal"],
+        recommended_warrants=recommended_warrants,
         mops_summary=mops_summary,
         news_items=news_items,
         bad_news_hits=bad_news_hits,
@@ -1123,8 +1652,8 @@ def select_best_gemini_model(client: Any) -> str | None:
 
 def _build_quant_markdown_table(items: list[CBAnalytics]) -> str:
     lines = [
-        "| 自選 | 代號 | 名稱 | CB價 | 轉換價 | 母股價 | 距轉換價 | Parity | 溢價率 | CBAS權利金 | 實質槓桿 | 兩平股價 | 強贖風險 | 量(張) | 動能分 | 頸線雷達 |",
-        "| :---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |",
+        "| 自選 | 代號 | 名稱 | CB價 | 轉換價 | 母股價 | 距轉換價 | Parity | 溢價率 | CBAS權利金 | 實質槓桿 | 兩平股價 | 強贖風險 | 量(張) | 動能分 | 頸線雷達 | 前高/權證訊號 |",
+        "| :---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- | --- |",
     ]
     for it in items:
         wl = "⭐" if it.in_watchlist else "—"
@@ -1133,9 +1662,87 @@ def _build_quant_markdown_table(items: list[CBAnalytics]) -> str:
             f"{it.stock_price:.2f} | {it.stock_vs_conv_pct:+.1f}% | {it.parity:.1f} | "
             f"{it.premium_rate:+.1f}% | {it.cbas_premium:.2f} | {it.effective_leverage:.2f}x | "
             f"{it.breakeven_price:.1f} | {it.call_risk_status} | {it.cb_volume:,.0f} | "
-            f"{it.momentum_score:.1f} | {it.neckline_status} |"
+            f"{it.momentum_score:.1f} | {it.neckline_status} | {it.warrant_opportunity_signal} |"
         )
     return "\n".join(lines)
+
+
+def _format_warrant_radar_section(items: list[CBAnalytics]) -> list[str]:
+    """Render Chapter 6: Stock broke prior high (>=10% pullback) while CB hasn't + liquid 1-3d warrants."""
+    lines: list[str] = [
+        "",
+        "## 六、 母股破前高・CB未過高（1-3天高流動性權證短線雷達）",
+        "",
+    ]
+    opportunities = [
+        it
+        for it in items
+        if it.stock_just_broke_prev_high or "逼近前高" in it.warrant_opportunity_signal
+    ]
+    if not opportunities:
+        lines.append(
+            "- 本週標的池暫無符合「母股剛突破前高（上一個有 ≥10% 回落的高點）且 CB 尚未突破前高」之短線權證追價訊號。"
+        )
+        return lines
+
+    lines.extend(
+        [
+            "| 代號 | 名稱 | 母股現價 / 前高(回落%) | CB現價 / CB前高 | 訊號判讀 | 操作建議 |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    for it in opportunities:
+        s_high_str = (
+            f"{it.stock_price:.2f} / {it.stock_prev_high:.2f} ({it.stock_pullback_pct:+.1f}%)"
+            if it.stock_prev_high and it.stock_pullback_pct is not None
+            else f"{it.stock_price:.2f} / N/A"
+        )
+        c_high_str = (
+            f"{it.cb_price:.2f} / {it.cb_prev_high:.2f} ({it.cb_vs_prev_high_pct:+.1f}%)"
+            if it.cb_prev_high and it.cb_vs_prev_high_pct is not None
+            else f"{it.cb_price:.2f} / N/A"
+        )
+        advice = (
+            "母股已突破前高、CB尚未跟上，具補漲動能，建議以高流動性認購權證短線操作 1-3 天"
+            if "建議權證" in it.warrant_opportunity_signal
+            else "觀察後續量能與 CB 補漲節奏"
+        )
+        lines.append(
+            f"| {it.cb_id} | {it.cb_name} | {s_high_str} | {c_high_str} | {it.warrant_opportunity_signal} | {advice} |"
+        )
+
+    for it in opportunities:
+        if "建議權證" not in it.warrant_opportunity_signal and not it.recommended_warrants:
+            continue
+        lines.extend(
+            [
+                "",
+                f"### {it.stock_id} {it.stock_name}（{it.cb_id} {it.cb_name}）1-3天高流動性認購權證精選",
+                "",
+            ]
+        )
+        if it.recommended_warrants:
+            lines.extend(
+                [
+                    "| 權證代號 | 權證名稱 | 市場 | 收盤價 | 成交張數 | 履約價 | 價內外 | 剩餘天數 | 預估槓桿 | 篩選備註 |",
+                    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+                ]
+            )
+            for w in it.recommended_warrants:
+                cp_str = f"{w.close_price:.2f}" if w.close_price is not None else "N/A"
+                st_str = f"{w.strike_price:.2f}" if w.strike_price is not None else "N/A"
+                m_str = f"{w.moneyness_pct:+.1f}%" if w.moneyness_pct is not None else "N/A"
+                d_str = f"{w.days_to_maturity}天" if w.days_to_maturity is not None else "N/A"
+                lev_str = f"{w.est_leverage:.1f}x" if w.est_leverage is not None else "N/A"
+                lines.append(
+                    f"| {w.warrant_id} | {w.warrant_name} | {w.market} | {cp_str} | {w.volume_lots:,.0f} | "
+                    f"{st_str} | {m_str} | {d_str} | {lev_str} | {w.liquidity_note} |"
+                )
+        else:
+            lines.append(
+                f"- 公開市場彙總暫未查得 `{it.stock_id}` 符合「日量 ≥50 張、剩餘 ≥45 天、價外15%~價內12%、單價 0.3~5.5 元」之認購權證數據，實單挑選建議優先鎖定價平附近（-8%~+5%）、剩餘 60~150 天且委買賣價差 1 檔內之造市積極權證。"
+            )
+    return lines
 
 
 def _generate_fallback_weekly_report(
@@ -1213,6 +1820,8 @@ def _generate_fallback_weekly_report(
         lines.append(
             f"- **{it.cb_id} {it.cb_name}**（{it.neckline_status}｜動能 `{it.momentum_score:.1f}`）：重訊「{mops_txt}」；新聞「{news_txt}」"
         )
+
+    lines.extend(_format_warrant_radar_section(items))
     lines.append("")
     lines.append("> 註：本報告為量化數據與公開資訊彙整（目前未呼叫 Gemini AI 或作為備援產出），不構成投資建議。")
     return "\n".join(lines)
@@ -1223,13 +1832,16 @@ def generate_gemini_weekly_report(
     trade_date: str,
     historical_cases: list[str],
 ) -> tuple[str, str]:
-    """Call Gemini (dynamic model selection + RAG injection) for 5-chapter CB weekly report."""
+    """Call Gemini (dynamic model selection + RAG injection) for 6-chapter CB & warrant weekly report."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key or genai is None:
         return _generate_fallback_weekly_report(items, trade_date, historical_cases), "Rule-Based Fallback"
 
     query_terms = " ".join(
-        [f"{it.cb_id} {it.cb_name} {it.stock_id} {it.neckline_status} {it.call_risk_status}" for it in items]
+        [
+            f"{it.cb_id} {it.cb_name} {it.stock_id} {it.neckline_status} {it.call_risk_status} {it.warrant_opportunity_signal}"
+            for it in items
+        ]
     )
     expert_ctx = knowledge_base.format_knowledge_prompt(query_terms, mode="weekly")
 
@@ -1259,23 +1871,45 @@ def generate_gemini_weekly_report(
                 "call_risk_status": it.call_risk_status,
                 "outstanding_pct": it.outstanding_pct,
                 "momentum_score": round(it.momentum_score, 2),
+                "stock_prev_high": round(it.stock_prev_high, 2) if it.stock_prev_high else None,
+                "stock_prev_high_date": it.stock_prev_high_date,
+                "stock_pullback_pct": it.stock_pullback_pct,
+                "stock_vs_prev_high_pct": round(it.stock_vs_prev_high_pct, 2) if it.stock_vs_prev_high_pct is not None else None,
+                "cb_prev_high": round(it.cb_prev_high, 2) if it.cb_prev_high else None,
+                "cb_vs_prev_high_pct": round(it.cb_vs_prev_high_pct, 2) if it.cb_vs_prev_high_pct is not None else None,
+                "warrant_opportunity_signal": it.warrant_opportunity_signal,
+                "recommended_warrants": [
+                    {
+                        "warrant_id": w.warrant_id,
+                        "warrant_name": w.warrant_name,
+                        "market": w.market,
+                        "close_price": w.close_price,
+                        "volume_lots": round(w.volume_lots, 0),
+                        "strike_price": w.strike_price,
+                        "moneyness_pct": round(w.moneyness_pct, 2) if w.moneyness_pct is not None else None,
+                        "days_to_maturity": w.days_to_maturity,
+                        "est_leverage": round(w.est_leverage, 2) if w.est_leverage is not None else None,
+                    }
+                    for w in it.recommended_warrants
+                ],
                 "mops": it.mops_summary,
                 "news": [n["title"] for n in it.news_items],
                 "bad_news_hits": it.bad_news_hits,
             }
         )
 
-    prompt = f"""你是一位資深台股可轉債（CB）與可轉債選擇權（CBAS）量化研究員，請根據以下真實市場數據（資料日：{trade_date}）、歷史強贖對照案例與專家知識庫，撰寫一份結構清晰、繁體中文、適合手機閱讀的「台股可轉債週報」。
+    prompt = f"""你是一位資深台股可轉債（CB）、可轉債選擇權（CBAS）與認購權證量化研究員，請根據以下真實市場數據（資料日：{trade_date}）、歷史強贖對照案例與專家知識庫，撰寫一份結構清晰、繁體中文、適合手機閱讀的「台股可轉債週報」。
 
 ### 嚴格規範
-1. **必須使用標準 Markdown 表格**（不可用樹狀文字或 ASCII 框線），並嚴格分成以下 5 大章節：
+1. **必須使用標準 Markdown 表格**（不可用樹狀文字或 ASCII 框線），並嚴格分成以下 6 大章節：
    - `## 一、 本週市場總覽與題材結構`
    - `## 二、 轉換價頸線突破雷達（±5% 亮燈警戒）`
    - `## 三、 CBAS 選擇權拆解與槓桿效率評估`
    - `## 四、 130% 強制贖回與利空風險健檢`
    - `## 五、 自選焦點深度點評與下週觀察策略`
-2. 嚴禁編造任何未出現在數據中的價格或日期。
-3. 在分析頸線突破、溢價收斂與強贖條款時，請自然融入專家知識庫的核心實戰心法。
+   - `## 六、 母股破前高・CB未過高（1-3天高流動性權證短線雷達）`（凡觸發 `⚡母股破前高・CB未過(建議權證)` 者，請明確說明母股已先突破前高、CB 尚未突破前高因此具短線補漲動能，並只列出 JSON 中 `recommended_warrants` 提供的真實高流動性權證，嚴禁自行編造權證代號）
+2. 嚴禁編造任何未出現在數據中的價格、日期或權證代號。
+3. 在分析頸線突破、前高權證補漲機會與強贖條款時，請自然融入專家知識庫的核心實戰心法。
 
 ### 專家知識庫（RAG 注入）
 {expert_ctx}
@@ -1378,7 +2012,10 @@ def _render_md_table_to_png_bytes(md_table_lines: list[str]) -> bytes | None:
             row_text = " ".join(normalized_body[r_idx - 1])
             bg = "#0f172a" if r_idx % 2 == 1 else "#162033"
             fg = "#e2e8f0"
-            if "頸線亮燈" in row_text or "🚨頸線" in row_text:
+            if "建議權證" in row_text or "⚡母股破前高" in row_text:
+                bg = "#082f49"
+                fg = "#38bdf8"
+            elif "頸線亮燈" in row_text or "🚨頸線" in row_text:
                 bg = "#422006"
                 fg = "#fde047"
             elif "剛突破" in row_text or "★" in row_text:
@@ -1609,12 +2246,16 @@ def render_interactive_html(
             tags.append("neck")
         if 5.0 < it.stock_vs_conv_pct <= 20.0:
             tags.append("breakout")
+        if "建議權證" in it.warrant_opportunity_signal or "逼近前高" in it.warrant_opportunity_signal:
+            tags.append("warrant")
         if it.call_risk_status != "安全" or it.bad_news_hits:
             tags.append("risk")
 
         row_cls = ""
         if "risk" in tags:
             row_cls = "row-risk"
+        elif "warrant" in tags:
+            row_cls = "row-warrant"
         elif "neck" in tags:
             row_cls = "row-neck"
         elif "breakout" in tags:
@@ -1639,6 +2280,7 @@ def render_interactive_html(
             f"<td>{it.cb_volume:,.0f}</td>"
             f"<td>{it.momentum_score:.1f}</td>"
             f"<td>{html.escape(it.neckline_status)}</td>"
+            f"<td>{html.escape(it.warrant_opportunity_signal)}</td>"
             f"</tr>"
         )
 
@@ -1665,7 +2307,8 @@ def render_interactive_html(
   table {{ width:100%; border-collapse:collapse; font-size:0.82rem; white-space:nowrap; }}
   th, td {{ border:1px solid #1f2937; padding:7px 8px; text-align:right; }}
   th {{ background:#1e293b; color:#38bdf8; position:sticky; top:0; text-align:center; }}
-  td:nth-child(1), td:nth-child(2), td:nth-child(3), td:nth-child(13), td:nth-child(16) {{ text-align:center; }}
+  td:nth-child(1), td:nth-child(2), td:nth-child(3), td:nth-child(13), td:nth-child(16), td:nth-child(17) {{ text-align:center; }}
+  tr.row-warrant {{ background: rgba(56, 189, 248, 0.14); color:#7dd3fc; }}
   tr.row-neck {{ background: rgba(250, 204, 21, 0.12); color:#fde047; }}
   tr.row-breakout {{ background: rgba(34, 197, 94, 0.12); color:#86efac; }}
   tr.row-risk {{ background: rgba(239, 68, 68, 0.14); color:#fca5a5; }}
@@ -1687,6 +2330,7 @@ def render_interactive_html(
     <div class="controls">
       <button class="pill active" onclick="filterRows('all', this)">全部 ({len(items)})</button>
       <button class="pill" onclick="filterRows('watchlist', this)">⭐ 自選清單</button>
+      <button class="pill" onclick="filterRows('warrant', this)">⚡ 破前高權證</button>
       <button class="pill" onclick="filterRows('neck', this)">🚨 ±5%頸線警戒</button>
       <button class="pill" onclick="filterRows('breakout', this)">★ 剛突破頸線</button>
       <button class="pill" onclick="filterRows('risk', this)">⚠️ 強贖/利空</button>
@@ -1695,7 +2339,7 @@ def render_interactive_html(
     <div class="table-wrap">
       <table id="cbTable">
         <thead>
-          <tr><th>自選</th><th>代號</th><th>名稱</th><th>CB價</th><th>轉換價</th><th>母股價</th><th>距轉換價</th><th>Parity</th><th>溢價率</th><th>CBAS權利金</th><th>實質槓桿</th><th>兩平股價</th><th>強贖風險</th><th>量(張)</th><th>動能分</th><th>頸線雷達</th></tr>
+          <tr><th>自選</th><th>代號</th><th>名稱</th><th>CB價</th><th>轉換價</th><th>母股價</th><th>距轉換價</th><th>Parity</th><th>溢價率</th><th>CBAS權利金</th><th>實質槓桿</th><th>兩平股價</th><th>強贖風險</th><th>量(張)</th><th>動能分</th><th>頸線雷達</th><th>前高/權證訊號</th></tr>
         </thead>
         <tbody>{"".join(rows_html)}</tbody>
       </table>

@@ -126,6 +126,8 @@ def _generate_fallback_single_report(
         lines.append(f"- **{it.cb_id} {it.cb_name}**")
         lines.append(f"  - MOPS 重訊：{mops_txt}")
         lines.append(f"  - 7 日新聞：{news_txt}")
+
+    lines.extend(master._format_warrant_radar_section(items))
     lines.append("")
     return "\n".join(lines)
 
@@ -140,7 +142,8 @@ def generate_gemini_single_report(
         return _generate_fallback_single_report(query, items, trade_date), "Rule-Based Fallback"
 
     query_terms = f"{query} " + " ".join(
-        f"{it.cb_id} {it.cb_name} {it.stock_id} {it.neckline_status}" for it in items
+        f"{it.cb_id} {it.cb_name} {it.stock_id} {it.neckline_status} {it.warrant_opportunity_signal}"
+        for it in items
     )
     expert_ctx = knowledge_base.format_knowledge_prompt(query_terms, mode="single")
 
@@ -171,6 +174,27 @@ def generate_gemini_single_report(
             "call_risk_status": it.call_risk_status,
             "outstanding_pct": it.outstanding_pct,
             "momentum_score": round(it.momentum_score, 2),
+            "stock_prev_high": round(it.stock_prev_high, 2) if it.stock_prev_high else None,
+            "stock_prev_high_date": it.stock_prev_high_date,
+            "stock_pullback_pct": it.stock_pullback_pct,
+            "stock_vs_prev_high_pct": round(it.stock_vs_prev_high_pct, 2) if it.stock_vs_prev_high_pct is not None else None,
+            "cb_prev_high": round(it.cb_prev_high, 2) if it.cb_prev_high else None,
+            "cb_vs_prev_high_pct": round(it.cb_vs_prev_high_pct, 2) if it.cb_vs_prev_high_pct is not None else None,
+            "warrant_opportunity_signal": it.warrant_opportunity_signal,
+            "recommended_warrants": [
+                {
+                    "warrant_id": w.warrant_id,
+                    "warrant_name": w.warrant_name,
+                    "market": w.market,
+                    "close_price": w.close_price,
+                    "volume_lots": round(w.volume_lots, 0),
+                    "strike_price": w.strike_price,
+                    "moneyness_pct": round(w.moneyness_pct, 2) if w.moneyness_pct is not None else None,
+                    "days_to_maturity": w.days_to_maturity,
+                    "est_leverage": round(w.est_leverage, 2) if w.est_leverage is not None else None,
+                }
+                for w in it.recommended_warrants
+            ],
             "mops": it.mops_summary,
             "news": [n["title"] for n in it.news_items],
             "bad_news_hits": it.bad_news_hits,
@@ -178,16 +202,17 @@ def generate_gemini_single_report(
         for it in items
     ]
 
-    prompt = f"""你是一位專精台股可轉債（CB）與 CBAS 選擇權的量化分析師，請針對使用者查詢標的「{query}」（資料日：{trade_date}），根據以下真實數據與專家知識庫，撰寫一份同規格 5 大章節的單一標的深度研究報告（繁體中文、適合手機閱讀）。
+    prompt = f"""你是一位專精台股可轉債（CB）、CBAS 選擇權與認購權證的量化分析師，請針對使用者查詢標的「{query}」（資料日：{trade_date}），根據以下真實數據與專家知識庫，撰寫一份同規格 6 大章節的單一標的深度研究報告（繁體中文、適合手機閱讀）。
 
 ### 嚴格規範
-1. **必須使用標準 Markdown 表格**，不可使用樹狀文字或憑空編造價格。
-2. 嚴格分成 5 個章節：
+1. **必須使用標準 Markdown 表格**，不可使用樹狀文字或憑空編造價格／權證代號。
+2. 嚴格分成 6 個章節：
    - `## 一、 標的總覽與同公司各期 CB 比較`
    - `## 二、 轉換價頸線突破與量價動能判讀`
    - `## 三、 CBAS 選擇權拆解、槓桿與兩平試算`
    - `## 四、 130% 強贖條款、餘額籌碼與利空掃描`
    - `## 五、 MOPS 重訊題材彙整與實戰觀察重點`
+   - `## 六、 母股破前高・CB未過高（1-3天高流動性權證短線雷達）`（若有權證資料請僅列 JSON `recommended_warrants` 中提供的真實高流動性權證）
 
 ### 專家知識庫（RAG 注入）
 {expert_ctx}
