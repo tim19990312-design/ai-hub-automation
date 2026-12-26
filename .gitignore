@@ -6,3 +6,6 @@ venv/
 .env
 daily_report.md
 error_log.md
+cb_weekly_report.md
+cb_watchlist_status.md
+cb_error_log.md
