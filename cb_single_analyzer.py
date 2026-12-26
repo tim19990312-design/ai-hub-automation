@@ -199,13 +199,19 @@ def generate_gemini_single_report(
 """
     try:
         client = genai.Client(api_key=api_key)
-        model_name = master.select_best_gemini_model(client) or "gemini-3.5-flash"
-        resp = client.models.generate_content(model=model_name, contents=prompt)
-        text = str(getattr(resp, "text", "") or "").strip()
-        if text:
-            return text, model_name
+        candidates = master.select_candidate_gemini_models(client)
+        if not candidates:
+            candidates = ["gemini-3.5-flash", "gemini-2.5-flash"]
+        for model_name in candidates[:4]:
+            try:
+                resp = client.models.generate_content(model=model_name, contents=prompt)
+                text = str(getattr(resp, "text", "") or "").strip()
+                if text:
+                    return text, model_name
+            except Exception as model_exc:
+                print(f"[gemini] Single model '{model_name}' failed: {model_exc}")
     except Exception as exc:
-        print(f"[gemini] Single analyzer generation failed ({exc}); using fallback.")
+        print(f"[gemini] Single analyzer client failed ({exc}); using fallback.")
 
     return _generate_fallback_single_report(query, items, trade_date), "Rule-Based Fallback"
 
