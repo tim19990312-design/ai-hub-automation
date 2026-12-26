@@ -1,28 +1,28 @@
-name: Taiwan CB Weekly Report & Watchlist Status
+name: TW-CB-Bot Weekly Report & Discord Push
 
 on:
   schedule:
-    # UTC 00:30 Monday equals Taiwan Time (UTC+8) 08:30 AM every Monday
-    - cron: "30 0 * * 1"
+    # UTC 10:30 Friday equals Taiwan Time (UTC+8) 18:30 every Friday
+    - cron: "30 10 * * 5"
   workflow_dispatch:
-    inputs:
-      mode:
-        description: "執行模式（all：週報+收藏評價 / weekly_only：僅CB週報 / watchlist_only：僅收藏清單評價）"
-        required: false
-        default: "all"
-        type: choice
-        options:
-          - all
-          - weekly_only
-          - watchlist_only
+
+permissions:
+  contents: write
+  pages: write
 
 jobs:
-  run-cb-weekly-pipeline:
+  run-cb-weekly:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Traditional Chinese CJK fonts for Matplotlib
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+          fc-cache -fv
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -30,24 +30,27 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install dependencies
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run CB weekly report and watchlist pipeline
+      - name: Run CB Master Pipeline
         env:
-          GDRIVE_WEBHOOK_URL: ${{ secrets.GDRIVE_WEBHOOK_URL }}
-          CB_PIPELINE_MODE: ${{ inputs.mode || 'all' }}
-        run: python cb_weekly_pipeline.py --mode "$CB_PIPELINE_MODE"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GITHUB_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ secrets.GITHUB_REPO || github.repository }}
+          MPLCONFIGDIR: ${{ runner.temp }}/.mplconfig
+        run: python cb_master_pipeline.py
 
-      - name: Upload generated CB Markdown reports as workflow artifacts
+      - name: Upload generated CB weekly artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cb-weekly-reports
+          name: tw-cb-weekly-artifacts
           path: |
-            cb_weekly_report.md
-            cb_watchlist_status.md
-            cb_error_log.md
+            TW_CB_*.png
+            TW_CB_*.html
+            TW_CB_*.md
           if-no-files-found: ignore

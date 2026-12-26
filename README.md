@@ -1,26 +1,35 @@
-# AI Hub Automation
+# AI Hub Automation & TW-CB-Bot
 
-使用 GitHub Actions 排程（每日台灣時間早上 08:00 / UTC 00:00）自動產生測試報告，並透過 Google Apps Script Webhook 寫入 Google Drive 的自動化專案。
+結合「每日 Google Drive 測試報告」與「台股可轉債（CB / CBAS）量化分析、GitHub Pages 互動報告與 Discord Webhook 推播」的雲端自動化儲存庫。
 
-## 專案結構
+## 專案架構
 
-- `main.py`: 每日自動化測試主程式，從環境變數 `GDRIVE_WEBHOOK_URL` 讀取 Google Apps Script Webhook 網址，產生 `daily_report.md` 並以 JSON POST 發送；若發生錯誤則產生 `error_log.md` 並嘗試發送至同一 Webhook。
-- `watchlist_cb.csv`: 台股可轉債（CB）個人收藏清單（欄位：`cb_code, stock_code, name, conversion_price, cost_price, notes`），可直接編輯增刪標的。
-- `cb_weekly_pipeline.py`: 台股 CB 週報與收藏清單評價自動化腳本，支援 `all`、`weekly_only`、`watchlist_only` 三種模式，整合 `yfinance`、TWSE OpenAPI、TPEx OpenAPI 與備援容錯機制，分別產出 `cb_weekly_report.md` 與 `cb_watchlist_status.md` 並透過 `GDRIVE_WEBHOOK_URL` 寫入 Google Drive；發生異常時產出並上傳 `cb_error_log.md`。
-- `requirements.txt`: Python 相依套件清單（`requests`、`yfinance`、`pandas`）。
-- `.github/workflows/daily_run.yml`: 每日測試報告排程（台灣時間每日 08:00）。
-- `.github/workflows/cb_weekly.yml`: 台股 CB 週報與收藏清單評價排程（台灣時間每週一 08:30 / UTC 00:30），支援 `workflow_dispatch` 手動指定 `mode`（`all` / `weekly_only` / `watchlist_only`）。
+### A. TW-CB-Bot（台股 CB / CBAS 量化分析與推播）
+- `cb_master_pipeline.py`: 週報主流水線。抓取 TPEx 每日行情表（`RSTA3104` / `RSta0113`）與公開轉債看板（`RSdrs001`）、`yfinance` 3 個月日 K、MOPS 民國年重訊與 Google News RSS 近 7 日新聞，計算 Parity、溢價率、±5% 轉換價頸線突破雷達、CBAS 權利金與實質槓桿、130% 強贖風險與動能評分；動態挑選最新 Gemini 模型並注入專家知識庫生成 5 大章節週報，繪製 16 欄結構表 PNG、雙雷達圖 PNG、手機互動 HTML，並以分章節 Rich Embeds（內嵌章節表格 PNG）＋ 2 張總結圖 ＋ 公開網址推播至 Discord。
+- `cb_single_analyzer.py`: 單一標的深度查詢引擎。支援 5 碼 CB 代號、4 碼母股代號或中文名稱，自動展開同母股最多 6 檔 CB，產出同規格 5 章節深度解析與圖表並推播至 Discord。
+- `cb_publisher.py`: 網頁發布模組。優先透過 GitHub REST API 將 `index.html`、`reports/weekly_{date}.html`、`single/{cb_id}_{ts}.html` 發布至 `gh-pages` 分支並啟用 GitHub Pages；若未設定則自動退回 Catbox / Litterbox / Bytebin / dpaste。
+- `knowledge_base.py` & `expert_posts/`: 無狀態環境的專家知識庫 RAG。每次執行自動同步 Git 追蹤的 `expert_posts/*.md`（或 `.txt`）進 SQLite `expert_knowledge.db`，依關鍵字擴展比對分數注入 Gemini 提示詞（週報上限 10 則、單股上限 8 則、最多 9,000 字）。
+- `my_watchlist.csv`: 個人自選清單（欄位：`cb_id,cb_name,conv_price,due_date,tcri`）。
 
-## 設定步驟
+### B. 既有每日 Google Drive 自動化（保留未動）
+- `main.py` & `.github/workflows/daily_run.yml`: 每日台灣時間 08:00 產出 `daily_report.md` 並透過 `GDRIVE_WEBHOOK_URL` 寫入 Google Drive。
 
-1. **部署 Google Apps Script Webhook**
-   - 在 Google Apps Script 建立網頁應用程式（Web App），接收 `POST` JSON `{"filename": "...", "content": "..."}` 並將檔案寫入目標 Google Drive 資料夾（`04_Output`）。
-2. **設定 GitHub Repository Secret**
-   - 前往 GitHub Repository 的 **Settings → Secrets and variables → Actions → New repository secret**。
-   - Name: `GDRIVE_WEBHOOK_URL`
-   - Secret: 貼上 Google Apps Script 部署後的網頁應用程式網址（`https://script.google.com/macros/s/.../exec`）。
-3. **編輯 CB 收藏清單**
-   - 依需求修改根目錄的 `watchlist_cb.csv`（目前內含範例標的，可直接覆寫或刪減）。
-4. **手動測試與即時查詢**
-   - 每日測試：前往 **Actions → Daily Google Drive Report Upload → Run workflow**。
-   - CB 週報 / 收藏狀態：前往 **Actions → Taiwan CB Weekly Report & Watchlist Status → Run workflow**，選擇 `mode`（例如選 `watchlist_only` 即可在手機或網頁隨時產出最新收藏評價表）。
+## GitHub Secrets 設定（Repository Settings → Secrets and variables → Actions）
+
+| Secret 名稱 | 必填 | 用途說明 |
+| --- | --- | --- |
+| `DISCORD_WEBHOOK_URL` | 建議必填 | Discord 頻道 Webhook 網址，接收 Rich Embeds、章節表格 PNG 與報告網址 |
+| `GEMINI_API_KEY` | 建議必填 | Google Gemini API 金鑰（未設時會自動退回規則式量化週報，確保流程不中斷） |
+| `GH_PAT` | 選填 | 若需跨 Repo 發布或權限受限時使用；同一 Repo 預設已直接使用 `secrets.GITHUB_TOKEN` 推送 `gh-pages` |
+| `GDRIVE_WEBHOOK_URL` | 保留 | 原有 `daily_run.yml` 使用的 Google Apps Script Webhook |
+
+## GitHub Actions Workflows
+
+1. **TW-CB-Bot Weekly Report & Discord Push** (`.github/workflows/cb_weekly.yml`)
+   - 每週五台灣時間 18:30（UTC `30 10 * * 5`）自動執行，亦支援手動一鍵執行。
+2. **TW-CB-Bot Single Target Query** (`.github/workflows/cb_single_query.yml`)
+   - 手動觸發並輸入 `query`（例如 `62746`、`6274` 或 `台燿`），即時分析並推播到 Discord。
+3. **TW-CB-Bot Add Expert Knowledge Note** (`.github/workflows/cb_knowledge_add.yml`)
+   - 手動輸入專家貼文標題與內容，自動存檔至 `expert_posts/` 並 commit 回 `main`。
+
+> 註：長駐型 WebSocket 機器人（`discord_cb_bot.py`）不適合直接於 GitHub Actions 掛機；目前採用「排程 + Actions 手動查詢 + Discord Webhook」免伺服器架構。若未來需要頻道即時互動輸入指令，可另行部署 Discord HTTP Interactions (Slash Commands) 或將 Bot 託管於雲端主機。
